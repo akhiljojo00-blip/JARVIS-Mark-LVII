@@ -1,0 +1,7 @@
+# JARVIS AirControl — Optional Hand Gesture Control Dependencies
+# Install with: pip install -r requirements-gesture.txt
+#
+# Note: Base JARVIS already includes opencv-python, numpy, and pyautogui.
+absl-py>=2.3
+matplotlib>=3.8
+mediapipe>=1.2.3
