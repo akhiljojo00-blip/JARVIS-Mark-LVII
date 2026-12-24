@@ -191,6 +191,8 @@ class TestGoalCompletionRegression(unittest.TestCase):
         self.assertTrue(all(o["status"] == goal_mod.OUTCOME_VERIFIED for o in res.outcomes))
 
     def test_4_action_skipped_never_reports_success(self) -> None:
+        from unittest import mock
+
         _stream = _per_round_stream([
             'open "notepad"',
             'scroll down 3',
@@ -198,7 +200,12 @@ class TestGoalCompletionRegression(unittest.TestCase):
         ])
 
         eng = self._make_engine(_stream)
-        res = eng.run("open notepad and type summary and scroll down", allow_fastpath=False)
+        with mock.patch.object(
+            screenact,
+            "scroll",
+            return_value=screenact.Act(ok=True, action="scroll", detail="down 3"),
+        ):
+            res = eng.run("open notepad and type summary and scroll down", allow_fastpath=False)
         self.assertNotEqual(res.status, lmod.STATUS_SUCCESS)
         statuses = {o["status"] for o in res.outcomes}
         self.assertIn(goal_mod.OUTCOME_SKIPPED, statuses)
@@ -228,6 +235,8 @@ class TestGoalCompletionRegression(unittest.TestCase):
         self.assertIn("skipped", res.summary.lower())
 
     def test_7_visual_change_without_goal_satisfaction_not_success(self) -> None:
+        from unittest import mock
+
         _stream = _per_round_stream([
             'scroll down 5',
             'done "screen changed so task succeeded"',
@@ -237,7 +246,12 @@ class TestGoalCompletionRegression(unittest.TestCase):
             return {o.outcome_id: (None, "environment cannot verify target outcome") for o in outcomes}
 
         eng = self._make_engine(_stream, final_verifier=_oracle)
-        res = eng.run("open notepad and type hello", allow_fastpath=False)
+        with mock.patch.object(
+            screenact,
+            "scroll",
+            return_value=screenact.Act(ok=True, action="scroll", detail="down 5"),
+        ):
+            res = eng.run("open notepad and type hello", allow_fastpath=False)
         self.assertNotEqual(res.status, lmod.STATUS_SUCCESS)
         self.assertEqual(res.status, lmod.STATUS_UNVERIFIABLE)
 

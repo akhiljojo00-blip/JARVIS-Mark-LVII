@@ -21,7 +21,9 @@
 | Run | `cancel_cleanup_ms` | `total_ms` | `disconnected` |
 |---|---:|---:|---|
 | Baseline (`task-44`) | `4.012 ms` | `674.230 ms` | `True` |
-| Post-change full suite (`task-96`) | **`1.288 ms`** | **`203.656 ms`** | **`True`** |
+| Post-change full suite (`task-96`, `e57542a`) | **`1.288 ms`** | **`203.656 ms`** | **`True`** |
+| Hardening release (`79a77bd`) | `3.698 ms` | `566.293 ms` | `True` |
+| Post-polish re-run (`3625c44` review) | `3.815 ms` | `425.859 ms` | `True` |
 
 ## 3. Offline `VISION-EVAL` Benchmark (Solo Run, 14 Scenarios × 3 Modes, 0 Paid Cloud Calls)
 

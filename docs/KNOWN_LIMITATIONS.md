@@ -7,7 +7,7 @@
 3. **Separate ULTRON Gemini key not yet provisioned:**
    `ultron_gemini_api_key` is optional and unset by default; live ULTRON cloud calls remain blocked until configured (recommended: separate Google Cloud project).
 4. **Live external SSE cancellation unverified:**
-   Real socket/task cancellation is verified against a local `127.0.0.1:0` TCP HTTP SSE server (~1.29 ms cleanup), not yet against live external cloud provider TLS/CDN endpoints.
+   Real socket/task cancellation is verified against a local `127.0.0.1:0` TCP HTTP SSE server (`3.698 ms` cleanup at `79a77bd` / `3.815 ms` latest re-run), not yet against live external cloud provider TLS/CDN endpoints.
 5. **Snapshot-based perception (not continuous live video):**
    VISION uses snapshot + speculative `kick()` perception (UIA + Windows OCR + Set-of-Marks), not continuous DXGI live video streaming.
 6. **No interactive user-coaching overlay:**
