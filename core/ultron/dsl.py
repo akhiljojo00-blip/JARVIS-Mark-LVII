@@ -455,6 +455,8 @@ class StreamSplitter:
         # Flag near-miss malformed commands instead of forwarding as prose.
         if re.match(r"^(?:open|click|point|type|press|scroll|wait|browser_click|browser_fill)\s+(?:#\d+|\"|[a-z]+\+)", stripped, re.I):
             return StreamEvent("rejected", stripped[:120])
+        if re.match(r"^browser_read\s+\S+", stripped, re.I):
+            return StreamEvent("rejected", stripped[:120])
         return StreamEvent("prose", stripped)
 
 

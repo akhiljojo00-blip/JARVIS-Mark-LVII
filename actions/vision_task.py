@@ -433,6 +433,8 @@ def run_desktop_task(
         _active_task_id = task_id
         _active_done = done_ev
         _last_state_snapshot["task_id"] = task_id
+        _last_actual_route.clear()
+        _last_actual_route["has_data"] = False
 
     _emit_status(player, "ULTRON RESTRICTED", "STARTING", cleaned_goal[:60], force=True)
 

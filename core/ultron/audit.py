@@ -13,13 +13,14 @@ Zero Qt imports. Zero AirControl imports.
 from __future__ import annotations
 
 import atexit
+from contextlib import contextmanager
 import json
 import logging
 import sqlite3
 import threading
 import time
 from pathlib import Path
-from typing import Any, Mapping, Optional
+from typing import Any, Iterator, Mapping, Optional
 
 from core.ultron import safety
 
@@ -280,3 +281,29 @@ def get_audit_log() -> AuditLog:
         if _default_log is None:
             _default_log = AuditLog()
         return _default_log
+
+
+@contextmanager
+def use_temp_audit_log(
+    tmp_path: Path | str,
+    *,
+    filename: str = "test_ultron_audit.db",
+    max_rows: int = DEFAULT_MAX_ROWS,
+) -> Iterator[AuditLog]:
+    """Redirect the global AuditLog singleton to a temporary DB for tests.
+
+    Guarantees production memory/ultron_audit.db is never mutated during tests
+    (including indirect writes from core.confirm).
+    """
+    global _default_log
+    db_path = Path(tmp_path) / filename
+    temp_log = AuditLog(db_path, max_rows=max_rows)
+    with _default_lock:
+        prev = _default_log
+        _default_log = temp_log
+    try:
+        yield temp_log
+    finally:
+        with _default_lock:
+            _default_log = prev
+        temp_log.close()

@@ -624,6 +624,8 @@ class ModelRouter:
                 metrics.provider = _provider_label(model)
                 metrics.fallback_used = idx > 0
                 metrics.fallback_count = idx
+                # Publish actual selected route immediately when execution begins.
+                self.last_metrics = metrics
                 emitted_any = False
                 try:
                     if self._stream_fn is not None:

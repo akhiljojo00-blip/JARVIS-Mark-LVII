@@ -481,22 +481,29 @@ class GoalTracker:
             elif explicit_done and not explicit_unverified:
                 oc.status = OUTCOME_VERIFIED
                 oc.evidence = f"fill completed ({detail[:60]})"
-            elif step_status == "success" and not explicit_unverified and "ok" in det_low:
+            elif step_status == "success" and not explicit_unverified and bool(re.search(r"\bok\b", det_low)):
                 oc.status = OUTCOME_VERIFIED
                 oc.evidence = f"type reported ok ({detail[:60]})"
             else:
                 oc.status = OUTCOME_CHANGED_UNVERIFIED
                 oc.evidence = f"text input dispatched without read-back proof ({detail[:60]})"
-        elif verb in ("browser_click", "browser_read"):
+        elif verb == "browser_read":
+            if step_status == "success" and not explicit_unverified:
+                oc.status = OUTCOME_VERIFIED
+                oc.evidence = f"browser_read returned content ({detail[:60]})"
+            else:
+                oc.status = OUTCOME_CHANGED_UNVERIFIED
+                oc.evidence = f"browser_read unverified ({detail[:60]})"
+        elif verb == "browser_click":
             if explicit_done and not explicit_unverified:
                 oc.status = OUTCOME_VERIFIED
-                oc.evidence = f"{verb} completed ({detail[:60]})"
+                oc.evidence = f"browser_click completed ({detail[:60]})"
             elif screen_changed or explicit_unverified:
                 oc.status = OUTCOME_CHANGED_UNVERIFIED
-                oc.evidence = f"{verb} changed state without final-state proof ({detail[:60]})"
+                oc.evidence = f"browser_click changed state without final-state proof ({detail[:60]})"
             else:
-                oc.status = OUTCOME_VERIFIED if step_status == "success" else OUTCOME_CHANGED_UNVERIFIED
-                oc.evidence = f"{verb}: {detail[:60]}"
+                oc.status = OUTCOME_CHANGED_UNVERIFIED
+                oc.evidence = f"browser_click dispatched without post-action proof ({detail[:60]})"
         elif verb in ("wait", "scroll", "press"):
             if step_status == "success":
                 oc.status = OUTCOME_VERIFIED if not explicit_unverified else OUTCOME_CHANGED_UNVERIFIED
@@ -629,7 +636,7 @@ class GoalTracker:
             if n_skipped > 0:
                 incomplete = ", ".join(o.outcome_id for o in self.outcomes if o.status == OUTCOME_SKIPPED)
                 return self._build_eval(
-                    TASK_PARTIAL_SUCCESS if False else TASK_CHANGED_UNVERIFIED,
+                    TASK_CHANGED_UNVERIFIED,
                     f"incomplete multi-step task: screen changed, but {incomplete} never executed",
                 )
             return self._build_eval(

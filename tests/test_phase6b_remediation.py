@@ -55,7 +55,8 @@ class _Snapper:
 class TestPhase6BExecutionSafety(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
-        self.audit_log = audit.AuditLog(Path(self._tmp.name) / "p6b.db", max_rows=500)
+        self._audit_ctx = audit.use_temp_audit_log(self._tmp.name, filename="p6b.db", max_rows=500)
+        self.audit_log = self._audit_ctx.__enter__()
         self.stop_ctrl = stop_mod.StopController(
             poll_s=0.01,
             key_down_fn=lambda _vk: False,
@@ -73,7 +74,7 @@ class TestPhase6BExecutionSafety(unittest.TestCase):
         confirm.clear_all()
         confirm.bind(None, None, None)
         screenact.set_halt_fn(None)
-        self.audit_log.close()
+        self._audit_ctx.__exit__(None, None, None)
         self._tmp.cleanup()
 
     # F6A-01: StopController watcher lifecycle & refcount
@@ -311,7 +312,8 @@ class TestPhase6BExecutionSafety(unittest.TestCase):
 class TestPhase6BProvidersConfirmAndLegacy(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
-        self.audit_log = audit.AuditLog(Path(self._tmp.name) / "p6b_shared.db", max_rows=200)
+        self._audit_ctx = audit.use_temp_audit_log(self._tmp.name, filename="p6b_shared.db", max_rows=200)
+        self.audit_log = self._audit_ctx.__enter__()
         self.shown = []
         confirm.clear_all()
         confirm.bind(lambda t, d: self.shown.append((t, d)), lambda: None, lambda _m: None)
@@ -321,7 +323,7 @@ class TestPhase6BProvidersConfirmAndLegacy(unittest.TestCase):
         confirm.clear_all()
         confirm.bind(None, None, None)
         screenact.set_halt_fn(None)
-        self.audit_log.close()
+        self._audit_ctx.__exit__(None, None, None)
         self._tmp.cleanup()
 
     # F6A-05: 5 target providers in CATALOG + benchmark-driven model_select

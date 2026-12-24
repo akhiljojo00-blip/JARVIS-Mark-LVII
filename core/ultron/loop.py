@@ -371,8 +371,11 @@ class ExecutionEngine:
                 keys.add(f"bsel:{sel}")
             if desc and cmd.verb == "browser_click":
                 keys.add(f"btgt:{desc}")
+                keys.add(f"tgt:{desc}")
             elif cmd.args.get("description"):
-                keys.add(f"btgt:{cls._norm_target(cmd.args.get('description', ''))}")
+                d_norm = cls._norm_target(cmd.args.get("description", ""))
+                keys.add(f"btgt:{d_norm}")
+                keys.add(f"tgt:{d_norm}")
         elif cmd.verb == "press":
             keys.add(f"press:{safety.normalize_key_combo(cmd.args.get('keys', ''))}")
         if not keys:
@@ -876,13 +879,6 @@ class ExecutionEngine:
 
         steps.append(rec)
         if rs.goal_tracker is not None and cmd.verb not in ("say", "done"):
-            after_title = ""
-            try:
-                if last_snap is not None and cmd.verb in ("open", "click", "point", "browser_click"):
-                    # Keep lightweight — avoid extra blocking UIA reads on every step.
-                    after_title = last_snap.title
-            except Exception:
-                after_title = ""
             rs.goal_tracker.record_step(
                 len(steps) - 1,
                 cmd.verb,
@@ -891,7 +887,7 @@ class ExecutionEngine:
                 rec.detail,
                 rec.verify_status,
                 snap_before_title=last_snap.title if last_snap else "",
-                snap_after_title=after_title,
+                snap_after_title="",
             )
 
         self._audit.record(
@@ -1105,6 +1101,18 @@ class ExecutionEngine:
                         wc = verify.detect_window_change(
                             prev_snap.hwnd, prev_snap.title, last_snap.hwnd, last_snap.title
                         )
+                        if wc.changed and rs.goal_tracker is not None and last_snap.title:
+                            # Promote any open_* outcome whose target matches the newly focused window title.
+                            new_t_low = last_snap.title.lower()
+                            for oc in rs.goal_tracker.outcomes:
+                                if (
+                                    oc.kind == "open_app"
+                                    and oc.status == goal_mod.OUTCOME_CHANGED_UNVERIFIED
+                                    and oc.expected_target
+                                    and oc.expected_target.lower() in new_t_low
+                                ):
+                                    oc.status = goal_mod.OUTCOME_VERIFIED
+                                    oc.evidence = f"window changed to matching title {last_snap.title!r}"
                         if wc.changed and rounds > 1 and not any(
                             s.command.startswith("open ") for s in steps[-2:]
                         ):
@@ -1198,11 +1206,37 @@ class ExecutionEngine:
                 else:
                     rs.final_status = STATUS_TIMEOUT
                     rs.summary = f"max planning rounds ({max_rounds}) reached without completion"
+                    if rs.goal_tracker is not None:
+                        ev = rs.goal_tracker.evaluate_final(
+                            latest_snap=last_snap,
+                            steps=steps,
+                            actions_executed=metrics.actions_executed,
+                            cancelled=self._cancelled(epoch, run_cancel),
+                            model_summary=rs.summary,
+                        )
+                        rs.outcomes = ev.outcomes
 
             self._enter(STATE_COMPLETE, transitions)
         finally:
             metrics.stop_latency_ms = self._stop.last_stop_latency_ms
             metrics.total_ms = round((time.perf_counter() - run_t0) * 1000.0, 3)
+            # Ensure cancelled runs can never accidentally report success.
+            if self._cancelled(epoch, run_cancel) and rs.final_status == STATUS_SUCCESS:
+                rs.final_status = STATUS_CANCELLED
+                rs.summary = self._stop.why or "cancelled"
+            if not rs.outcomes and rs.goal_tracker is not None:
+                rs.outcomes = [o.to_dict() for o in rs.goal_tracker.outcomes]
+            if not metrics.fastpath_used:
+                try:
+                    self._audit.record(
+                        "loop:complete",
+                        outcome=rs.final_status,
+                        target_summary=safety.redact(goal_clean[:120]),
+                        latency_ms=metrics.total_ms,
+                        error="" if rs.final_status in (STATUS_SUCCESS, STATUS_CHANGED_UNVERIFIED) else rs.summary,
+                    )
+                except Exception:
+                    pass
             self._stop.set_automation_active(False)
             self._stop.unregister_cancel_cb("ultron_router")
             self._stop.release_watcher()
@@ -1211,25 +1245,6 @@ class ExecutionEngine:
                     self._running = False
                     self._active_goal = ""
             done_ev.set()
-
-        # Ensure cancelled runs can never accidentally report success.
-        if self._cancelled(epoch, run_cancel) and rs.final_status == STATUS_SUCCESS:
-            rs.final_status = STATUS_CANCELLED
-            rs.summary = self._stop.why or "cancelled"
-
-        if not rs.outcomes and rs.goal_tracker is not None:
-            rs.outcomes = [o.to_dict() for o in rs.goal_tracker.outcomes]
-
-        try:
-            self._audit.record(
-                "loop:complete",
-                outcome=rs.final_status,
-                target_summary=safety.redact(goal_clean[:120]),
-                latency_ms=metrics.total_ms,
-                error="" if rs.final_status in (STATUS_SUCCESS, STATUS_CHANGED_UNVERIFIED) else rs.summary,
-            )
-        except Exception:
-            pass
 
         return LoopResult(
             status=rs.final_status,

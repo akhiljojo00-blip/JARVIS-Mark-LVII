@@ -566,13 +566,13 @@ def classify_action(
     )
     if is_sens:
         flags.append("sensitive_target")
-        if act in ("type", "smart_type", "fill_form", "paste", "read_value", "get_value", "extract_password"):
+        if act in ("type", "smart_type", "fill_form", "browser_fill", "paste", "read_value", "get_value", "extract_password"):
             level, reason = _raise(level, reason, LEVEL_BLOCK, sens_reason)
         else:
             level, reason = _raise(level, reason, LEVEL_FIRM, sens_reason)
 
     # 3. Prevent typing raw secrets supplied via untrusted/screen contexts.
-    if act in ("type", "smart_type", "fill_form", "paste"):
+    if act in ("type", "smart_type", "fill_form", "browser_fill", "paste"):
         typed_val = str(args.get("text", "") or "")
         if typed_val and looks_secret(typed_val):
             flags.append("secret_payload")
@@ -603,10 +603,10 @@ def classify_action(
 
     # 6. Executable file launch check (RUNS_CODE).
     check_path = file_path or str(args.get("path", "") or "")
-    if check_path and is_executable_path(check_path) and act in ("open", "open_file", "launch", "run", "click", "double_click"):
+    if check_path and is_executable_path(check_path) and act in ("open", "open_file", "launch", "run", "click", "double_click", "browser_click"):
         flags.append("runs_code")
         level, reason = _raise(level, reason, LEVEL_FIRM, f"executable or script target ({os.path.basename(check_path)})")
-    if target_name and is_executable_path(target_name) and act in ("click", "double_click", "smart_click", "open"):
+    if target_name and is_executable_path(target_name) and act in ("click", "double_click", "smart_click", "browser_click", "open"):
         flags.append("runs_code")
         level, reason = _raise(level, reason, LEVEL_FIRM, f"executable or script target ({target_name[:48]})")
 
@@ -626,7 +626,7 @@ def classify_action(
             level, reason = _raise(level, reason, s_lvl, s_why)
 
     # 9. Full untruncated action-label semantic checks (financial / destructive / outbound / standard).
-    if act in ("click", "double_click", "smart_click", "submit", "press", "close_tab"):
+    if act in ("click", "double_click", "smart_click", "browser_click", "submit", "press", "close_tab"):
         # Include full target_name and under_words — never truncated!
         label_norm = _norm_words(f"{target_name} {under_words}")
         if act == "close_tab":

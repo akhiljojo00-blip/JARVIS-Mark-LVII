@@ -906,10 +906,17 @@ class _BrowserSession:
     async def _is_password_el(self, el) -> bool:
         try:
             tag_type = str(await el.get_attribute("type") or "").strip().lower()
-            if tag_type == "password":
+            if tag_type in ("password", "hidden"):
                 return True
             ac = str(await el.get_attribute("autocomplete") or "").strip().lower()
-            if ac in ("current-password", "new-password"):
+            if ac in (
+                "current-password",
+                "new-password",
+                "one-time-code",
+                "cc-number",
+                "cc-csc",
+                "cc-exp",
+            ):
                 return True
         except Exception:
             pass

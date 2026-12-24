@@ -87,20 +87,23 @@ class TestGoalCompletionRegression(unittest.TestCase):
 
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
-        self.audit_log = audit.AuditLog(Path(self._tmp.name) / "goal_audit.db", max_rows=200)
+        self._audit_ctx = audit.use_temp_audit_log(self._tmp.name, filename="goal_audit.db", max_rows=200)
+        self.audit_log = self._audit_ctx.__enter__()
         self.stop_ctrl = stop_mod.StopController(
             release_fn=lambda: [],
             audit_log=self.audit_log,
         )
+        confirm.clear_all()
         confirm.bind(lambda _t, _d: None, lambda: None, lambda _m: None)
         screenact.set_halt_fn(None)
 
     def tearDown(self) -> None:
         self.stop_ctrl.detach()
         confirm.resolve(False)
+        confirm.clear_all()
         confirm.bind(None, None, None)
         screenact.set_halt_fn(None)
-        self.audit_log.close()
+        self._audit_ctx.__exit__(None, None, None)
         self._tmp.cleanup()
 
     def _make_engine(self, stream_fn, *, open_app_fn=None, browser_fn=None, final_verifier=None, grab_thumb_fn=None):
@@ -364,6 +367,142 @@ class TestBrowserDomAdapterAndDsl(unittest.TestCase):
             finally:
                 stp.detach()
                 aud.close()
+
+    def test_browser_safety_classification_and_no_auto_launch(self) -> None:
+        from unittest import mock
+        from actions import browser_control as bc
+
+        # Semantic safety checks must cover browser_click and browser_fill.
+        for label, expected_flag in (
+            ("Delete account", "destructive_action"),
+            ("Place order", "financial_action"),
+            ("Send message", "outbound_action"),
+        ):
+            v = safety.classify_action("browser_click", target_name=label, is_untrusted_source=True)
+            self.assertEqual(v.level, safety.LEVEL_FIRM, label)
+            self.assertIn(expected_flag, v.flags)
+
+        v_exe = safety.classify_action("browser_click", target_name="setup.exe", file_path="setup.exe", is_untrusted_source=True)
+        self.assertEqual(v_exe.level, safety.LEVEL_FIRM)
+        self.assertIn("runs_code", v_exe.flags)
+
+        v_pw = safety.classify_action("browser_fill", target_name="#password", args={"text": "pw"}, is_untrusted_source=True)
+        self.assertEqual(v_pw.level, safety.LEVEL_BLOCK)
+
+        v_sec = safety.classify_action("browser_fill", target_name="#search", args={"text": "sk-1234567890abcdef123456"}, is_untrusted_source=True)
+        self.assertEqual(v_sec.level, safety.LEVEL_FIRM)
+        self.assertIn("secret_payload", v_sec.flags)
+
+        # Defense-in-depth secret payload refusal in BrowserAdapter.fill
+        ad_sec = ba.BrowserAdapter(browser_fn=lambda _a, _p: "status=done")
+        self.assertTrue(ad_sec.fill(selector="#search", text="sk-1234567890abcdef123456").startswith("status=blocked"))
+
+        # Blocked/error strings from read_page must not be wrapped as untrusted content.
+        ad_blk = ba.BrowserAdapter(browser_fn=lambda _a, _p: "status=blocked reason=password field")
+        self.assertEqual(ad_blk.read_page(), "status=blocked reason=password field")
+
+        # discover_elements must NOT spawn a browser when no session is active.
+        with mock.patch.object(bc._registry, "has", return_value=False), \
+             mock.patch.object(bc._registry, "get", side_effect=AssertionError("must not call get()")):
+            self.assertEqual(ad_sec.discover_elements(), [])
+
+    def test_password_el_blocks_otp_hidden_and_payment_fields(self) -> None:
+        import asyncio
+        from actions import browser_control as bc
+
+        class _El:
+            def __init__(self, attrs):
+                self._attrs = attrs
+            async def get_attribute(self, k):
+                return self._attrs.get(k)
+
+        sess = bc._BrowserSession("chrome")
+        for attrs in (
+            {"type": "password"},
+            {"type": "hidden"},
+            {"autocomplete": "one-time-code"},
+            {"autocomplete": "cc-number"},
+            {"autocomplete": "cc-csc"},
+            {"autocomplete": "cc-exp"},
+        ):
+            self.assertTrue(asyncio.run(sess._is_password_el(_El(attrs))), attrs)
+        self.assertFalse(asyncio.run(sess._is_password_el(_El({"type": "text", "autocomplete": "off"}))))
+
+    def test_goal_tracker_no_substring_ok_or_unproven_click(self) -> None:
+        gt = goal_mod.GoalTracker("fill search with broken token")
+        gt.record_step(0, "browser_fill", {"selector": "#q", "text": "broken"}, "success", "typed broken without readback", verify_status="")
+        self.assertEqual(gt.outcomes[0].status, goal_mod.OUTCOME_CHANGED_UNVERIFIED)
+
+        gt2 = goal_mod.GoalTracker("click Submit")
+        gt2.record_step(0, "browser_click", {"text": "Submit"}, "success", "Clicked text: Submit", verify_status="")
+        self.assertEqual(gt2.outcomes[0].status, goal_mod.OUTCOME_CHANGED_UNVERIFIED)
+
+        gt3 = goal_mod.GoalTracker("read the page")
+        gt3.record_step(0, "browser_read", {}, "success", "<<<UNTRUSTED source=browser>>>hi<<<END UNTRUSTED>>>", verify_status="")
+        self.assertEqual(gt3.outcomes[0].status, goal_mod.OUTCOME_VERIFIED)
+
+    def test_dsl_rejects_browser_read_extra_args_and_cross_verb_blocked_identity(self) -> None:
+        sp = dsl.StreamSplitter()
+        evs = sp.feed("browser_read extra args\n")
+        self.assertEqual(len(evs), 1)
+        self.assertEqual(evs[0].kind, "rejected")
+
+        c_b = dsl.parse_line('browser_click "Delete account"')
+        c_d = dsl.parse_line('click "Delete account"')
+        self.assertTrue(bool(lmod.ExecutionEngine._target_identities(c_b) & lmod.ExecutionEngine._target_identities(c_d)))
+
+    def test_router_publishes_actual_route_when_streaming_begins_and_loop_title_change(self) -> None:
+        seen_during_stream = []
+        rtr_holder = {}
+
+        def _stream(model, _sys, _prompt, _cancel):
+            lm = rtr_holder["r"].last_metrics
+            seen_during_stream.append((lm.provider, lm.model) if lm else (None, None))
+            yield "hello\n"
+
+        r = rmod.ModelRouter(stream_fn=_stream, mode="ultron")
+        rtr_holder["r"] = r
+        chunks = list(r.stream_text("hi", system="sys", tier=rmod.TIER_FAST))
+        self.assertEqual(chunks, ["hello\n"])
+        self.assertTrue(seen_during_stream and bool(seen_during_stream[0][1]))
+
+        # Verify ExecutionEngine updates open_app outcome when next snapshot title matches target.
+        class _SeqSnapper:
+            def __init__(self):
+                self.i = 0
+                self.snaps = [_snap(hwnd=1, title="Desktop"), _snap(hwnd=2, title="Untitled - Notepad")]
+            def read_now(self, **_kw):
+                s = self.snaps[min(self.i, len(self.snaps) - 1)]
+                self.i += 1
+                return s
+
+        with tempfile.TemporaryDirectory() as tmpdir, audit.use_temp_audit_log(tmpdir, filename="title_test.db") as aud:
+            stp = stop_mod.StopController(release_fn=lambda: [], audit_log=aud)
+            try:
+                eng = lmod.ExecutionEngine(
+                    router=rmod.ModelRouter(stream_fn=_per_round_stream(['open "Notepad"', 'done "opened"'])),
+                    snapshotter=_SeqSnapper(),
+                    stop_ctrl=stp,
+                    audit_log=aud,
+                    open_app_fn=lambda _n: "status=started action=open_app",
+                    grab_thumb_fn=_changing_thumbs(),
+                )
+                res = eng.run("open Notepad", allow_fastpath=False)
+                self.assertEqual(res.status, lmod.STATUS_SUCCESS)
+                self.assertEqual(res.outcomes[0]["status"], goal_mod.OUTCOME_VERIFIED)
+
+                # max_rounds exhaustion must evaluate outcomes (mark pending actionable as skipped).
+                eng_to = lmod.ExecutionEngine(
+                    router=rmod.ModelRouter(stream_fn=lambda _m, _s, _p, _c: iter(['say "thinking"\n'])),
+                    snapshotter=_SeqSnapper(),
+                    stop_ctrl=stp,
+                    audit_log=aud,
+                )
+                res_to = eng_to.run("open Notepad and type hi", allow_fastpath=False, max_rounds=1)
+                self.assertEqual(res_to.status, lmod.STATUS_TIMEOUT)
+                self.assertTrue(all(o["status"] == goal_mod.OUTCOME_SKIPPED for o in res_to.outcomes))
+            finally:
+                stp.detach()
 
 
 if __name__ == "__main__":

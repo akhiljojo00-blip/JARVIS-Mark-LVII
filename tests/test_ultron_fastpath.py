@@ -1,15 +1,24 @@
 """tests/test_ultron_fastpath.py — Tests for core.ultron.fastpath."""
 from __future__ import annotations
 
+import tempfile
 import unittest
 from unittest.mock import patch
 
 from core import input_arbitrator as arb
 from core import screenact
-from core.ultron import fastpath
+from core.ultron import audit, fastpath
 
 
 class TestFastpathMatching(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self._audit_ctx = audit.use_temp_audit_log(self._tmp.name, filename="fp_match.db")
+        self._audit_ctx.__enter__()
+
+    def tearDown(self):
+        self._audit_ctx.__exit__(None, None, None)
+        self._tmp.cleanup()
     def test_predictable_matches(self):
         self.assertEqual(fastpath.match("open notepad").kind, "open_app")
         self.assertEqual(fastpath.match("Please launch Calculator.").kind, "open_app")
@@ -51,9 +60,16 @@ class TestFastpathMatching(unittest.TestCase):
 
 
 class TestFastpathExecution(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self._audit_ctx = audit.use_temp_audit_log(self._tmp.name, filename="fp_exec.db")
+        self._audit_ctx.__enter__()
+
     def tearDown(self):
         screenact.set_halt_fn(None)
         arb.trigger_emergency_stop("cleanup")
+        self._audit_ctx.__exit__(None, None, None)
+        self._tmp.cleanup()
 
     def test_respects_halt_signal(self):
         screenact.set_halt_fn(lambda: True)

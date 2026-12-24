@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import asyncio
+import tempfile
 import time
 import unittest
 from unittest import mock
 
 from actions import browser_control as bc
 from core import confirm, screenact
+from core.ultron import audit
 
 
 class _FakeEl:
@@ -126,9 +128,13 @@ class _FakeSess:
 
 class TestConfirmTiers(unittest.TestCase):
     def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self._audit_ctx = audit.use_temp_audit_log(self._tmp.name, filename="confirm_test.db")
+        self._audit_ctx.__enter__()
         self.shown: list[tuple[str, str]] = []
         self.hidden = 0
         self.logs: list[str] = []
+        confirm.clear_all()
         confirm.bind(
             lambda t, d: self.shown.append((t, d)),
             lambda: setattr(self, "hidden", self.hidden + 1),
@@ -138,7 +144,10 @@ class TestConfirmTiers(unittest.TestCase):
 
     def tearDown(self) -> None:
         confirm.resolve(False)
+        confirm.clear_all()
         confirm.bind(None, None, None)
+        self._audit_ctx.__exit__(None, None, None)
+        self._tmp.cleanup()
 
     def test_firm_tier_rejects_voice_and_requires_ui_button(self) -> None:
         ran = []
@@ -198,14 +207,21 @@ class TestConfirmTiers(unittest.TestCase):
 
 class TestBrowserSafetyIntegration(unittest.TestCase):
     def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self._audit_ctx = audit.use_temp_audit_log(self._tmp.name, filename="browser_safety_test.db")
+        self._audit_ctx.__enter__()
         self.shown = []
+        confirm.clear_all()
         confirm.bind(lambda t, d: self.shown.append((t, d)), lambda: None, lambda _m: None)
         screenact.set_halt_fn(None)
 
     def tearDown(self) -> None:
         confirm.resolve(False)
+        confirm.clear_all()
         confirm.bind(None, None, None)
         screenact.set_halt_fn(None)
+        self._audit_ctx.__exit__(None, None, None)
+        self._tmp.cleanup()
 
     def test_password_field_refused_in_browser_type_and_fill_form(self) -> None:
         pw_el = _FakeEl(attrs={"type": "password"})

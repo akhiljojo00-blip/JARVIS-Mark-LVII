@@ -300,15 +300,16 @@ class TestUltronLoop(unittest.TestCase):
 
         el = _SpaEl("Delete Project")
         sess = _SpaSess(_SpaPage(el))
-        with mock.patch.object(bc._registry, "get", return_value=sess), \
+        with tempfile.TemporaryDirectory() as tmpdir, audit.use_temp_audit_log(tmpdir, filename="spa_loop.db"), \
+             mock.patch.object(bc._registry, "get", return_value=sess), \
              mock.patch.object(bc._registry, "pop_native_url", return_value=None):
             msg = bc.browser_control({"action": "click", "selector": "#primary-action"})
-        self.assertIn("[CONFIRMATION_PENDING]", msg)
+            self.assertIn("[CONFIRMATION_PENDING]", msg)
 
-        # Same URL, SPA swaps button text to a different destructive action!
-        el.text = "Transfer Ownership"
-        self.assertFalse(confirm.resolve(True, source="ui"))
-        self.assertFalse(el.clicked)
+            # Same URL, SPA swaps button text to a different destructive action!
+            el.text = "Transfer Ownership"
+            self.assertFalse(confirm.resolve(True, source="ui"))
+            self.assertFalse(el.clicked)
 
 
 if __name__ == "__main__":

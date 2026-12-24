@@ -16,7 +16,7 @@ from unittest import mock
 
 from actions import vision_task as vt
 from core import confirm, input_arbitrator
-from core.ultron import router as rmod
+from core.ultron import audit, router as rmod
 from memory import config_manager as cm
 from providers.llm_openai import OpenAICompatLLM
 
@@ -164,6 +164,9 @@ class TestPhase6CConfigIsolationAndFlag(unittest.TestCase):
 
 class TestPhase6CVisionTaskLifecycle(unittest.TestCase):
     def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self._audit_ctx = audit.use_temp_audit_log(self._tmp.name, filename="p6c_lifecycle.db")
+        self._audit_ctx.__enter__()
         vt._reset_for_tests()
         vt._engine_factory_override = None
         vt._enabled_override = None
@@ -176,6 +179,8 @@ class TestPhase6CVisionTaskLifecycle(unittest.TestCase):
         vt._reset_for_tests()
         confirm.clear_all()
         confirm.bind(None, None, None)
+        self._audit_ctx.__exit__(None, None, None)
+        self._tmp.cleanup()
 
     def test_disabled_by_default_does_not_initialize_engine(self) -> None:
         vt._enabled_override = lambda: False

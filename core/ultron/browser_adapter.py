@@ -127,6 +127,8 @@ class BrowserAdapter:
         sens, why = safety.sensitive_target(target_label)
         if sens:
             return f"status=blocked reason={why}"
+        if text and safety.looks_secret(text):
+            return "status=blocked reason=refused to type secret/credential value into browser field"
         if selector:
             return self._call("type", {"selector": selector, "text": text, "clear_first": bool(clear_first)})
         if description:
@@ -151,7 +153,8 @@ class BrowserAdapter:
     def read_page(self, *, max_chars: int = 3000) -> str:
         """Read visible page text, redact secrets, and wrap as untrusted data."""
         raw = self._call("get_text", {})
-        if raw.startswith("status=failed"):
+        low = str(raw or "").strip().lower()
+        if low.startswith(("status=failed", "status=blocked", "error:")):
             return raw
         return safety.wrap_untrusted("browser", safety.redact(raw[:max_chars]))
 
@@ -163,6 +166,8 @@ class BrowserAdapter:
         """
         try:
             from actions import browser_control as bc
+            if not bc._registry.has():
+                return []
             sess = bc._registry.get()
             if sess is None:
                 return []
