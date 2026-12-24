@@ -5,7 +5,7 @@
 2. **External cloud provider credentials:**
    Only `gemini_api_key` is currently configured on disk. `ultron_gemini_api_key` (recommended separate GCP project) and optional keys for `xAI`, `OpenRouter`, `NVIDIA NIM`, and `Hugging Face` are unset — live testing against those endpoints is **BLOCKED BY MISSING CREDENTIALS**.
 3. **Live external SSE cancellation:**
-   Verified on real local `127.0.0.1:0` TCP HTTP SSE (`1.288 ms` cleanup), not yet verified against external cloud TLS/CDN endpoints.
+   Verified on real local `127.0.0.1:0` TCP HTTP SSE (`3.698 ms` cleanup at `79a77bd` / `3.137 ms` latest re-run), not yet verified against external cloud TLS/CDN endpoints.
 4. **Legacy action wrapping:**
    `actions/browser_control.py` and `actions/computer_control.py` integrate full `safety` + `confirm` + `audit` + `stop`. Older standalone helpers (`open_app.py`, `desktop.py`, `computer_settings.py`, `file_controller.py`) retain targeted safety/confirm/trash guards (`file_controller.py` disables permanent delete) without unified `audit` / `input_arbitrator` wrapping on every helper.
 5. **Snapshot-based perception:**

@@ -406,6 +406,16 @@ class TestBrowserDomAdapterAndDsl(unittest.TestCase):
              mock.patch.object(bc._registry, "get", side_effect=AssertionError("must not call get()")):
             self.assertEqual(ad_sec.discover_elements(), [])
 
+        # Unexpected exceptions in discover_elements must be logged (redacted) and return [].
+        with mock.patch.object(bc._registry, "has", side_effect=RuntimeError("boom sk-1234567890abcdef123456")), \
+             self.assertLogs("ultron.browser_adapter", level="WARNING") as cm:
+            self.assertEqual(ad_sec.discover_elements(), [])
+        joined = "\n".join(cm.output)
+        self.assertIn("discover_elements failed", joined)
+        self.assertIn("RuntimeError", joined)
+        self.assertNotIn("sk-1234567890", joined)
+        self.assertIn("[REDACTED]", joined)
+
     def test_password_el_blocks_otp_hidden_and_payment_fields(self) -> None:
         import asyncio
         from actions import browser_control as bc

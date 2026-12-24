@@ -39,6 +39,7 @@
   - Fixed `_position_ultron_pill()` to center over `_center_split` at `origin.y() + 40` with width clamping — eliminating the `1160px` overlap with `"VOICE INTERFACE"`.
 
 ### 4. New Regression Tests & Public Docs
-- **New:** [tests/test_goal_completion_and_browser_adapter.py](file:///<PROJECT_ROOT>/tests/test_goal_completion_and_browser_adapter.py) (14 tests covering all 7 mandatory goal-completion cases + browser DOM adapter safety).
+- **New:** [tests/test_goal_completion_and_browser_adapter.py](file:///<PROJECT_ROOT>/tests/test_goal_completion_and_browser_adapter.py) (19 tests covering all 7 mandatory goal-completion cases, browser DOM adapter safety, `79a77bd` hardening regressions, and redacted `discover_elements()` exception logging).
+- **Follow-up Hardening (`79a77bd` + Polish Pass):** Enforced `browser_click` / `browser_fill` safety classification and secret payload refusal, blocked `hidden` / OTP / payment-card fields, isolated test `AuditLog` usage via `audit.use_temp_audit_log()`, hardened `goal.py` / `loop.py` / `router.py` / `dsl.py` / `vision_task.py` tracking, and logged unexpected exceptions in `browser_adapter.discover_elements()` at `WARNING` level with `safety.redact()`.
 - **New/Updated Public Docs:** `README.md`, `CHANGELOG.md`, `docs/{ARCHITECTURE,SECURITY,INSTALLATION,PROVIDER_CONFIGURATION,TESTING,KNOWN_LIMITATIONS}.md`.
 - **Updated Screenshots:** Re-captured clean rendered PyQt6 screenshots (`01`, `02`, `03`, `04`, `05`, `06`) in `VISION_UI_FINAL_SCREENSHOTS/` at `1160×720` and `1440×900`.

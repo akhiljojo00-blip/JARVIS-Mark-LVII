@@ -13,12 +13,15 @@ Zero Qt imports. Zero parallel browser execution engine. Zero AirControl imports
 """
 from __future__ import annotations
 
+import logging
 import threading
 import time
 from typing import Any, Callable, Optional
 from urllib.parse import urlparse
 
 from core.ultron import safety
+
+_log = logging.getLogger("ultron.browser_adapter")
 
 ALLOWED_SCHEMES = frozenset({"http", "https"})
 
@@ -197,6 +200,11 @@ class BrowserAdapter:
             raw_items = sess.run(_query(), timeout=5)
             if isinstance(raw_items, list):
                 return sanitize_dom_elements(raw_items)
-        except Exception:
+        except Exception as exc:
+            _log.warning(
+                "discover_elements failed (%s): %s",
+                type(exc).__name__,
+                safety.redact(str(exc)),
+            )
             return []
         return []

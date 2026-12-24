@@ -139,7 +139,7 @@ See [docs/SECURITY.md](docs/SECURITY.md).
 ## Testing
 
 ```powershell
-# Core isolated regression suite (128 tests including goal completion, browser adapter,
+# Core isolated regression suite (133 tests including goal completion, browser adapter,
 # credential isolation, Phase 2-6C, and real local TCP SSE cancellation)
 py -3.13 -m unittest tests.test_goal_completion_and_browser_adapter tests.test_credential_isolation_and_budget tests.test_ultron_dsl tests.test_ultron_loop tests.test_ultron_safety tests.test_ultron_stop tests.test_ultron_verify tests.test_ultron_fastpath tests.test_ultron_router tests.test_ultron_audit tests.test_ultron_perception tests.test_ultron_vision_fallback tests.test_ultron_confirm_browser tests.test_phase2_foundation tests.test_phase6b_remediation tests.test_phase6c_integration
 
