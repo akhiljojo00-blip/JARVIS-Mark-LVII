@@ -976,21 +976,25 @@ def test_panel_settings_survive():
         return
     app = QApplication.instance() or QApplication([])
 
+    import hashlib
+    import tempfile
     import ui as UI
+    from memory import config_manager as cm
     from memory.config_manager import (get_pipeline, get_provider_config,
                                        get_provider_mode, save_pipeline,
                                        save_provider_config,
                                        save_provider_mode,
                                        save_sidecar_provider)
 
-    # The test writes the real config and puts it back. A fresh install has
-    # none yet: then the file it made is removed again afterwards.
-    cfg_file = Path(__file__).resolve().parent.parent / "config" / "api_keys.json"
-    had_config = cfg_file.exists()
-    restore = json.loads(cfg_file.read_text(encoding="utf-8")).get("providers") \
-        if had_config else None
+    # F6B-NEW-01 permanent fix: NEVER mutate the real config/api_keys.json!
+    # Run the entire round-trip inside an isolated temporary config file and
+    # verify the production config hash is unchanged afterwards.
+    real_cfg = Path(__file__).resolve().parent.parent / "config" / "api_keys.json"
+    real_hash_before = hashlib.sha256(real_cfg.read_bytes()).hexdigest() if real_cfg.exists() else None
 
-    try:
+    with tempfile.TemporaryDirectory(prefix="jarvis_prov_test_") as _tmp_cfg_dir:
+      cfg_file = Path(_tmp_cfg_dir) / "api_keys.json"
+      with cm.use_temp_config(cfg_file):
         save_provider_mode("gemini")
         save_pipeline(stt="", llm="", tts="")
         save_sidecar_provider("")
@@ -1067,11 +1071,10 @@ def test_panel_settings_survive():
         combos = ov2.findChildren(QComboBox)
         check(f"all {len(combos)} boxes ignore the wheel unless focused",
               combos and all(isinstance(c, UI._ScrollSafeCombo) for c in combos))
-    finally:
-        from memory.config_manager import _patch_config
-        _patch_config(providers=restore or {})
-        if not had_config:
-            cfg_file.unlink(missing_ok=True)
+    real_hash_after = hashlib.sha256(real_cfg.read_bytes()).hexdigest() if real_cfg.exists() else None
+    check("production api_keys.json untouched by provider tests",
+          real_hash_before == real_hash_after,
+          f"{real_hash_before} != {real_hash_after}")
 
 
 # ─────────────────────────────────────────────────────────────────────────────

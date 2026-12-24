@@ -179,72 +179,85 @@ def _user_profile() -> dict:
     return {}
 
 def _type(text: str, interval: float = 0.03) -> str:
-    _require_pyautogui()
-    time.sleep(0.3)
-    pyautogui.typewrite(text, interval=interval)
+    from core import screenact
+    res = screenact.type_text(text)
+    if not res.ok:
+        return str(res)
     return f"Typed: {text[:60]}{'…' if len(text) > 60 else ''}"
 
 
 def _smart_type(text: str, clear_first: bool = True) -> str:
-    _require_pyautogui()
+    from core import screenact
     if clear_first:
         _clear_field()
-        time.sleep(0.1)
-
-    if len(text) > 20 and _require_pyperclip():
-        pyperclip.copy(text)
-        time.sleep(0.1)
-        paste_key = "command" if _get_os() == "mac" else "ctrl"
-        pyautogui.hotkey(paste_key, "v")
-        return f"Smart-typed (clipboard): {text[:60]}{'…' if len(text) > 60 else ''}"
-
-    pyautogui.typewrite(text, interval=0.04)
+        time.sleep(0.05)
+    res = screenact.type_text(text)
+    if not res.ok:
+        return str(res)
     return f"Smart-typed: {text[:60]}{'…' if len(text) > 60 else ''}"
 
 
 def _click(x=None, y=None, button: str = "left", clicks: int = 1) -> str:
-    _require_pyautogui()
+    from core import screenact
     if x is not None and y is not None:
-        pyautogui.click(x, y, button=button, clicks=clicks)
+        pt = screenact.Point(int(x), int(y), origin="legacy", label="computer_control")
+        res = screenact.click(pt, button=button, clicks=clicks)
+        if not res.ok:
+            return str(res)
         return f"{'Double-c' if clicks == 2 else 'C'}licked ({x}, {y}) [{button}]"
+    if screenact.is_halted():
+        return str(screenact._fail("click", "aborted by emergency stop"))
+    _require_pyautogui()
+    cx, cy = pyautogui.position()
+    if screenact._lands_on_self(int(cx), int(cy)):
+        return str(screenact._fail("click", screenact.SELF_POINT,
+                                   origin="legacy", point=(int(cx), int(cy))))
     pyautogui.click(button=button, clicks=clicks)
     return f"Clicked at current position [{button}]"
 
 
 def _hotkey(*keys) -> str:
-    _require_pyautogui()
-    pyautogui.hotkey(*keys)
+    from core import screenact
+    chord = "+".join(str(k).strip() for k in keys if str(k).strip())
+    res = screenact.press(chord)
+    if not res.ok:
+        return str(res)
     return f"Hotkey: {'+'.join(keys)}"
 
 
 def _press(key: str) -> str:
-    _require_pyautogui()
-    pyautogui.press(key)
+    from core import screenact
+    res = screenact.press(key)
+    if not res.ok:
+        return str(res)
     return f"Pressed: {key}"
 
 
 def _scroll(direction: str = "down", amount: int = 3) -> str:
-    _require_pyautogui()
-    vertical   = direction in ("up", "down")
-    amount     = max(1, min(60, abs(int(amount))))
-    # `amount` is wheel notches. pyautogui counts 1/120 of a notch on Windows and
-    # whole notches elsewhere, so "scroll 3" moved the page by nothing on Windows.
-    units      = amount * 120 if sys.platform == "win32" else amount
-    clicks     = units if direction in ("up", "right") else -units
-    pyautogui.scroll(clicks) if vertical else pyautogui.hscroll(clicks)
+    from core import screenact
+    amount = max(1, min(20, abs(int(amount))))
+    res = screenact.scroll(direction=direction, amount=amount)
+    if not res.ok:
+        return str(res)
     return f"Scrolled {direction} ×{amount}"
 
 
 def _move(x: int, y: int, duration: float = 0.3) -> str:
-    _require_pyautogui()
-    pyautogui.moveTo(x, y, duration=duration)
+    from core import screenact
+    pt = screenact.Point(int(x), int(y), origin="legacy", label="computer_control")
+    res = screenact.hover(pt)
+    if not res.ok:
+        return str(res)
     return f"Mouse → ({x}, {y})"
 
 
 def _drag(x1: int, y1: int, x2: int, y2: int, duration: float = 0.5) -> str:
-    _require_pyautogui()
-    pyautogui.moveTo(x1, y1, duration=0.2)
-    pyautogui.dragTo(x2, y2, duration=duration, button="left")
+    from core import screenact
+    start = screenact.Point(int(x1), int(y1), origin="legacy", label="drag_start")
+    end = screenact.Point(int(x2), int(y2), origin="legacy", label="drag_end")
+    res = screenact.drag(start, end, duration=duration)
+    if not res.ok:
+        return str(res)
     return f"Dragged ({x1},{y1}) → ({x2},{y2})"
 
 
@@ -257,14 +270,19 @@ def _clipboard_get() -> str:
 
 
 def _clipboard_paste(text: str) -> str:
-    if _require_pyperclip():
-        pyperclip.copy(text)
-        time.sleep(0.1)
-        _require_pyautogui()
-        paste_key = "command" if _get_os() == "mac" else "ctrl"
-        pyautogui.hotkey(paste_key, "v")
-        return f"Pasted: {text[:60]}{'…' if len(text) > 60 else ''}"
-    return "pyperclip not available"
+    from core import screenact
+    if screenact.is_halted():
+        return str(screenact._fail("paste", "aborted by emergency stop"))
+    if screenact._self_has_keyboard():
+        return str(screenact._fail("paste", screenact.SELF_FOCUS))
+    if not _require_pyperclip():
+        return "pyperclip not available"
+    pyperclip.copy(text)
+    time.sleep(0.1)
+    res = screenact.press("ctrl+v")
+    if not res.ok:
+        return str(res)
+    return f"Pasted: {text[:60]}{'…' if len(text) > 60 else ''}"
 
 
 def _screenshot(save_path: str | None = None) -> str:
@@ -276,11 +294,14 @@ def _screenshot(save_path: str | None = None) -> str:
 
 
 def _clear_field() -> str:
-    _require_pyautogui()
-    select_key = "command" if _get_os() == "mac" else "ctrl"
-    pyautogui.hotkey(select_key, "a")
-    time.sleep(0.1)
-    pyautogui.press("delete")
+    from core import screenact
+    res_sel = screenact.press("ctrl+a")
+    if not res_sel.ok:
+        return str(res_sel)
+    time.sleep(0.05)
+    res_del = screenact.press("delete")
+    if not res_del.ok:
+        return str(res_del)
     return "Field cleared"
 
 def _focus_window(title: str) -> str:
@@ -541,54 +562,252 @@ def _screen_find(description: str) -> tuple[int, int] | None:
 
     return None
 
+def _cc_audit(action: str, safety_level: str, result: str, *,
+              target_summary: str = "", args: dict | None = None,
+              confirm_tier: str = "none", confirm_outcome: str = "none",
+              error: str = "") -> None:
+    try:
+        from core.ultron import audit
+        audit.get_audit_log().record(
+            f"computer_control:{action}",
+            mode="jarvis",
+            origin="computer_control",
+            safety_level=safety_level,
+            confirm_tier=confirm_tier,
+            confirm_outcome=confirm_outcome,
+            target_summary=target_summary or action,
+            args=args,
+            outcome=result[:40],
+            error=error,
+        )
+    except Exception:
+        pass
+
+
+def _cc_fg_title() -> str:
+    try:
+        from core import screenview
+        _app, title, _pid, _hwnd = screenview._foreground()
+        return str(title or "")
+    except Exception:
+        return ""
+
+
+def _cc_fg_hwnd() -> int:
+    try:
+        from core import screenview
+        _app, _title, _pid, hwnd = screenview._foreground()
+        return int(hwnd) if isinstance(hwnd, int) else 0
+    except Exception:
+        return 0
+
+
+def _cc_safety_gate(action: str, params: dict) -> str | None:
+    """Shared Phase 4 safety/consent/audit gate for legacy computer_control actions (F6A-03).
+
+    Returns None when safe to run immediately, or a refusal/[CONFIRMATION_PENDING] string.
+    """
+    from core import confirm, screenact
+    from core.ultron import safety
+
+    gated_actions = (
+        "type", "smart_type", "click", "left_click", "double_click", "right_click",
+        "drag", "hotkey", "press", "paste", "clear_field", "screen_click",
+    )
+    if action not in gated_actions:
+        return None
+
+    if screenact.is_halted():
+        _cc_audit(action, "firm", "cancelled", error="aborted by emergency stop")
+        return outcome.failed("computer_control", "aborted by emergency stop")
+
+    fg_title = _cc_fg_title()
+    fg_hwnd = _cc_fg_hwnd()
+
+    raw_keys = params.get("keys", "")
+    key_str = (
+        "+".join(str(k).strip() for k in raw_keys)
+        if isinstance(raw_keys, list) else str(raw_keys or "")
+    )
+    if action == "press":
+        key_str = str(params.get("key", "enter") or "enter")
+    elif action == "clear_field":
+        key_str = "ctrl+a"
+
+    target_name = str(params.get("description", "") or "")
+    norm_action = (
+        "click" if action in ("left_click", "double_click", "right_click", "screen_click")
+        else ("press" if action in ("hotkey", "clear_field") else action)
+    )
+
+    verdict = safety.classify_action(
+        norm_action,
+        args=params,
+        target_name=target_name,
+        window_title=fg_title,
+        expected_hwnd=fg_hwnd or None,
+        fg_hwnd=fg_hwnd or None,
+        keys=key_str,
+        is_untrusted_source=bool(target_name),
+    )
+
+    if verdict.blocked:
+        _cc_audit(action, verdict.level, "blocked", target_summary=target_name or key_str,
+                  args=params, error=verdict.reason)
+        return outcome.failed("computer_control", verdict.reason)
+
+    if not verdict.needs_confirm:
+        return None
+
+    params_copy = dict(params)
+    expected_hwnd = fg_hwnd
+
+    def _revalidate() -> bool:
+        if screenact.is_halted():
+            return False
+        if expected_hwnd:
+            now_hwnd = _cc_fg_hwnd()
+            if now_hwnd and now_hwnd != expected_hwnd:
+                return False
+        return True
+
+    def _run_approved() -> str:
+        if not _revalidate():
+            _cc_audit(action, verdict.level, "stale_rejected",
+                      target_summary=target_name or key_str,
+                      confirm_tier=verdict.level, confirm_outcome="stale_rejected")
+            return outcome.failed("computer_control", "foreground window changed after confirmation; cancelled")
+        res = _dispatch_computer_action(action, params_copy)
+        _cc_audit(action, verdict.level, "executed",
+                  target_summary=target_name or key_str, args=params_copy,
+                  confirm_tier=verdict.level, confirm_outcome="executed")
+        return res
+
+    title = f"Computer {action}: {safety.redact((key_str or target_name or fg_title or action)[:56])}"
+    detail = f"Window: {safety.redact(fg_title[:80]) or '(unknown)'}\nReason: {verdict.reason}"
+    msg = confirm.request(
+        f"cc_{action}",
+        title,
+        detail,
+        _run_approved,
+        tier=verdict.level,
+        target_hash=verdict.target_hash,
+        revalidate=_revalidate,
+    )
+    _cc_audit(action, verdict.level, "confirm_pending",
+              target_summary=target_name or key_str, args=params_copy,
+              confirm_tier=verdict.level, confirm_outcome="pending")
+    return msg
+
+
+def _dispatch_computer_action(action: str, params: dict) -> str:
+    if action == "type":
+        return _type(params.get("text", ""))
+
+    if action == "smart_type":
+        return _smart_type(
+            params.get("text", ""),
+            clear_first=params.get("clear_first", True),
+        )
+
+    if action in ("click", "left_click"):
+        return _click(params.get("x"), params.get("y"), "left", 1)
+
+    if action == "double_click":
+        return _click(params.get("x"), params.get("y"), "left", 2)
+
+    if action == "right_click":
+        return _click(params.get("x"), params.get("y"), "right", 1)
+
+    if action == "move":
+        return _move(int(params.get("x", 0)), int(params.get("y", 0)))
+
+    if action == "drag":
+        return _drag(
+            int(params.get("x1", 0)), int(params.get("y1", 0)),
+            int(params.get("x2", 0)), int(params.get("y2", 0)),
+        )
+
+    if action == "hotkey":
+        raw  = params.get("keys", "")
+        keys = [k.strip() for k in raw.split("+")] if isinstance(raw, str) else raw
+        return _hotkey(*keys)
+
+    if action == "press":
+        return _press(params.get("key", "enter"))
+
+    if action == "scroll":
+        return _scroll(
+            direction=params.get("direction", "down"),
+            amount=int(params.get("amount", 3)),
+        )
+
+    if action == "copy":
+        return _clipboard_get()
+
+    if action == "paste":
+        return _clipboard_paste(params.get("text", ""))
+
+    if action == "screenshot":
+        return _screenshot(params.get("path"))
+
+    if action == "screen_find":
+        coords = _screen_find(params.get("description", ""))
+        return f"{coords[0]},{coords[1]}" if coords else "NOT_FOUND"
+
+    if action == "screen_click":
+        desc   = params.get("description", "")
+        coords = _screen_find(desc)
+        if coords:
+            time.sleep(0.2)
+            click_res = _click(x=coords[0], y=coords[1])
+            if "FAILED" in str(click_res) or "aborted" in str(click_res).lower():
+                return click_res
+            return f"Clicked '{desc}' at {coords}"
+        return f"Element not found on screen: '{desc}'"
+
+    if action == "wait":
+        secs = float(params.get("seconds", 1.0))
+        secs = min(secs, 30.0)
+        time.sleep(secs)
+        return f"Waited {secs}s"
+
+    if action == "clear_field":
+        return _clear_field()
+
+    if action == "focus_window":
+        return _focus_window(params.get("title", ""))
+
+    if action in ("close_app", "close_application", "quit_app"):
+        return _close_app(
+            params.get("app_name") or params.get("text") or "",
+            confirmed_index=params.get("confirmed"),
+        )
+
+    if action == "random_data":
+        dt     = params.get("type", "name")
+        result = _random_data(dt)
+        print(f"[ComputerControl] 🎲 random {dt} → {result}")
+        return result
+
+    if action == "user_data":
+        field   = params.get("field", "name")
+        profile = _user_profile()
+        value   = profile.get(field, "")
+        if not value:
+            value = _random_data(field)
+            print(f"[ComputerControl] ⚠️ No '{field}' in memory, using random: {value}")
+        return value
+
+    return f"Unknown action: '{action}'"
+
+
 def computer_control(
     parameters: dict,
     response=None,
     player=None,
     session_memory=None,
 ) -> str:
-    """
-    Dispatch table for all computer control actions.
-
-    parameters keys (all optional unless noted):
-      action        : (required) one of the actions listed below
-      text          : text to type or paste
-      x, y          : screen coordinates
-      button        : 'left' | 'right' (default: left)
-      keys          : hotkey string, e.g. 'ctrl+c'
-      key           : single key name, e.g. 'enter'
-      direction     : 'up' | 'down' | 'left' | 'right'
-      amount        : scroll amount (default: 3)
-      seconds       : wait duration
-      title         : window title fragment for focus_window
-      description   : natural-language element description for screen_find/click
-      type          : data type for random_data
-      field         : memory field name for user_data
-      clear_first   : bool, clear field before typing (default: true)
-      path          : save path for screenshot (must be inside home dir)
-
-    Actions:
-      type          — type text at cursor
-      smart_type    — clear field + type (clipboard-backed)
-      click         — left click
-      double_click  — double left click
-      right_click   — right click
-      move          — move mouse
-      drag          — click-drag between two points
-      hotkey        — key combination
-      press         — single key
-      scroll        — scroll the wheel
-      copy          — read clipboard
-      paste         — write + paste clipboard
-      screenshot    — capture screen (safe path only)
-      wait          — sleep N seconds
-      clear_field   — select-all + delete
-      focus_window  — bring window to foreground
-      screen_find   — AI element finder (returns x,y)
-      screen_click  — AI element finder + click
-      random_data   — generate fake form data
-      user_data     — pull real data from memory
-    """
     params = parameters or {}
     action = params.get("action", "").lower().strip()
 
@@ -596,115 +815,25 @@ def computer_control(
         return "No action specified for computer_control."
 
     if player:
-        # Terminal, not the HUD: the activity log is for the conversation and
-        # for problems, not a receipt for every keystroke. See
-        # core/outcome.is_problem().
         print(f"[ComputerControl] {action}")
 
-    print(f"[ComputerControl] ▶ {action}  {params}")
+    print(f"[ComputerControl] ▶ {action}")
 
     try:
-
-        if action == "type":
-            return _type(params.get("text", ""))
-
-        if action == "smart_type":
-            return _smart_type(
-                params.get("text", ""),
-                clear_first=params.get("clear_first", True),
-            )
-
-        if action in ("click", "left_click"):
-            return _click(params.get("x"), params.get("y"), "left", 1)
-
-        if action == "double_click":
-            return _click(params.get("x"), params.get("y"), "left", 2)
-
-        if action == "right_click":
-            return _click(params.get("x"), params.get("y"), "right", 1)
-
-        if action == "move":
-            return _move(int(params.get("x", 0)), int(params.get("y", 0)))
-
-        if action == "drag":
-            return _drag(
-                int(params.get("x1", 0)), int(params.get("y1", 0)),
-                int(params.get("x2", 0)), int(params.get("y2", 0)),
-            )
-
-        if action == "hotkey":
-            raw  = params.get("keys", "")
-            keys = [k.strip() for k in raw.split("+")] if isinstance(raw, str) else raw
-            return _hotkey(*keys)
-
-        if action == "press":
-            return _press(params.get("key", "enter"))
-
-        if action == "scroll":
-            return _scroll(
-                direction=params.get("direction", "down"),
-                amount=int(params.get("amount", 3)),
-            )
-
-        if action == "copy":
-            return _clipboard_get()
-
-        if action == "paste":
-            return _clipboard_paste(params.get("text", ""))
-
-        if action == "screenshot":
-            return _screenshot(params.get("path"))
-
-        if action == "screen_find":
-            coords = _screen_find(params.get("description", ""))
-            return f"{coords[0]},{coords[1]}" if coords else "NOT_FOUND"
-
-        if action == "screen_click":
-            desc   = params.get("description", "")
-            coords = _screen_find(desc)
-            if coords:
-                time.sleep(0.2)
-                _click(x=coords[0], y=coords[1])
-                return f"Clicked '{desc}' at {coords}"
-            return f"Element not found on screen: '{desc}'"
-
-        if action == "wait":
-            secs = float(params.get("seconds", 1.0))
-            secs = min(secs, 30.0)
-            time.sleep(secs)
-            return f"Waited {secs}s"
-
-        if action == "clear_field":
-            return _clear_field()
-
-        if action == "focus_window":
-            return _focus_window(params.get("title", ""))
-
-        if action in ("close_app", "close_application", "quit_app"):
-            return _close_app(
-                params.get("app_name") or params.get("text") or "",
-                confirmed_index=params.get("confirmed"),
-            )
-
-        if action == "random_data":
-            dt     = params.get("type", "name")
-            result = _random_data(dt)
-            print(f"[ComputerControl] 🎲 random {dt} → {result}")
-            return result
-
-        if action == "user_data":
-            field   = params.get("field", "name")
-            profile = _user_profile()
-            value   = profile.get(field, "")
-            if not value:
-                value = _random_data(field)
-                print(f"[ComputerControl] ⚠️ No '{field}' in memory, using random: {value}")
-            return value
-
-        return f"Unknown action: '{action}'"
-
+        gate = _cc_safety_gate(action, params)
+        if gate is not None:
+            return gate
+        res = _dispatch_computer_action(action, params)
+        if action in (
+            "type", "smart_type", "click", "left_click", "double_click", "right_click",
+            "drag", "hotkey", "press", "paste", "clear_field", "screen_click", "close_app",
+            "close_application", "quit_app",
+        ):
+            _cc_audit(action, "allow", "executed", args=params)
+        return res
     except Exception as e:
         print(f"[ComputerControl] ❌ {action}: {e}")
+        _cc_audit(action, "allow", "failed", error=str(e))
         return f"computer_control '{action}' failed: {e}"
 
 

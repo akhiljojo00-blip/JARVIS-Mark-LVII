@@ -106,3 +106,29 @@ a small built-in fallback — instead of crashing.
 - Settings and keys live in `config/api_keys.json` through
   `memory/config_manager.py`; never write that file directly.
 - Keep to the libraries already in `requirements.txt`.
+- VISION ULTRON must remain disabled by default (`ultron_enabled=False`). Never
+  enable unrestricted autonomy or set `manual_hardware_verified=True` based
+  solely on automated, mocked, or simulated tests. Physical validation and
+  explicit user authorization are required.
+
+## Testing & Integration Guardrails (from VISION Phases 6A–6C)
+
+- Tests that save or mutate configuration MUST use
+  `memory.config_manager.use_temp_config(tmp_path)` instead of writing to or
+  restoring the production `config/api_keys.json`. DPAPI re-encryption can
+  change the file hash even when logical credentials remain unchanged.
+- Tests exercising `core.ultron.audit`, `core.confirm`, or their global
+  singletons MUST inject or redirect to a temporary `AuditLog`. Test execution
+  must not modify the production `memory/ultron_audit.db`.
+- After editing `gui/window.py` or `ui.py`, run a headless Qt smoke test using
+  `QT_QPA_PLATFORM=offscreen`. Construct `MainWindow` and invoke every newly
+  connected signal/slot path. Syntax checks alone cannot detect missing
+  theme/style attributes or incorrectly placed slot code.
+- Streaming cancellation MUST be verified against a real local TCP HTTP SSE
+  server (`127.0.0.1:0`). Measure cancellation from the actual cancellation
+  timestamp and verify connection closure, task cleanup, and resource release.
+  Mock queue-exit timing is not evidence of network cancellation.
+- Every new execution integration MUST preserve the existing safety,
+  confirmation, audit, and cancellation architecture. Never introduce a
+  parallel execution engine or independent confirmation mechanism without an
+  explicitly reviewed architectural decision.

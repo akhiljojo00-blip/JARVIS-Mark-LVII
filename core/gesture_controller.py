@@ -25,6 +25,7 @@ from typing import Any, Callable, Optional, Tuple
 import cv2
 import pyautogui
 
+from core import input_arbitrator
 from core.gesture_config import GestureConfig, load_gesture_config, save_gesture_config
 from core.gesture_mapper import GestureMapper
 from core.gesture_recognizer import GestureEvent, GestureRecognizer, GestureType
@@ -107,7 +108,11 @@ class GestureController:
         # Preview throttle (max ~20 FPS preview)
         self._last_preview_time = 0.0
 
-        # Safety: auto cleanup at exit
+        # Safety: auto cleanup at exit + yield cleanly when ULTRON preempts pointer
+        input_arbitrator.register_yield_callback(
+            input_arbitrator.OWNER_AIRCONTROL,
+            lambda _new_owner: self._safety_release_mouse(all_buttons=True),
+        )
         atexit.register(self.stop)
 
     @property
@@ -294,12 +299,18 @@ class GestureController:
             if _is_hotkey_pressed(self.config.emergency_hotkey):
                 print("[AirControl] Emergency hotkey triggered via dedicated watcher!")
                 self._safety_release_mouse(all_buttons=True)
+                input_arbitrator.trigger_emergency_stop("Ctrl+Alt+G")
                 threading.Thread(target=self.stop, daemon=True).start()
                 break
             time.sleep(0.02)
 
     def _actuate(self, event: GestureEvent) -> None:
         """Deliver computer control action using screenact / pyautogui."""
+        # Yield immediately if ULTRON holds the exclusive pointer lease.
+        if event.event_type in ("MOVE", "CLICK", "DRAG_START", "DRAG_MOVE", "SCROLL"):
+            if not input_arbitrator.can_act(input_arbitrator.OWNER_AIRCONTROL):
+                self._safety_release_mouse(all_buttons=True)
+                return
         try:
             if event.event_type == "MOVE":
                 sx, sy = self.mapper.map_to_screen(event.x, event.y)

@@ -85,6 +85,11 @@ from gui.overlays import (
 from gui.providers_panel import (
     ProvidersOverlay,
 )
+from gui.ultron_workspace import (
+    NavRail,
+    SystemPulseBar,
+    UltronWorkspace,
+)
 
 from PyQt6.QtWidgets import QGridLayout
 
@@ -118,6 +123,8 @@ class MainWindow(QMainWindow):
     _quiz_hide_sig  = pyqtSignal()
     _review_sig     = pyqtSignal(str, str, object, object)  # document review payload
     _aircontrol_sig = pyqtSignal()
+    _ultron_status_sig = pyqtSignal(str, str, str)  # (mode, state, detail) — thread-safe ULTRON pill
+    _workspace_mode_sig = pyqtSignal(int)           # 0 = JARVIS, 1 = ULTRON (non-destructive switch)
 
     def __init__(self, face_path: str):
         super().__init__()
@@ -168,9 +175,24 @@ class MainWindow(QMainWindow):
         root = QVBoxLayout(central)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
+        self._pulse_bar = SystemPulseBar(central)
+        root.addWidget(self._pulse_bar)
         root.addWidget(self._build_header())
 
-        body = QHBoxLayout()
+        shell = QHBoxLayout()
+        shell.setContentsMargins(0, 0, 0, 0)
+        shell.setSpacing(0)
+
+        self._nav_rail = NavRail(central)
+        self._nav_rail.mode_selected.connect(self._set_workspace_mode)
+        self._nav_rail.console_requested.connect(self._open_vision_console)
+        self._nav_rail.providers_requested.connect(self._open_providers)
+        self._nav_rail.settings_requested.connect(lambda: self._toggle_drawer(True))
+        shell.addWidget(self._nav_rail, stretch=0)
+
+        jarvis_page = QWidget(central)
+        jarvis_page.setStyleSheet("background: transparent;")
+        body = QHBoxLayout(jarvis_page)
         body.setContentsMargins(10, 10, 10, 10)
         body.setSpacing(10)
 
@@ -370,7 +392,19 @@ class MainWindow(QMainWindow):
         self._right_panel = self._build_right_panel()
         body.addWidget(self._right_panel, stretch=0)
 
-        root.addLayout(body, stretch=1)
+        self._ultron_workspace = UltronWorkspace(parent=central)
+        self._ultron_workspace.mode_changed.connect(lambda _v: self._refresh_mode_chip())
+        self._ultron_workspace.stop_requested.connect(self._on_ultron_stop_clicked)
+        self._ultron_workspace.open_providers_requested.connect(self._open_providers)
+        self._ultron_workspace.open_console_requested.connect(self._open_vision_console)
+        self._ultron_workspace.task_dispatch_requested.connect(self._dispatch_ultron_task)
+
+        self._mode_stack = QStackedWidget(central)
+        self._mode_stack.addWidget(jarvis_page)
+        self._mode_stack.addWidget(self._ultron_workspace)
+        shell.addWidget(self._mode_stack, stretch=1)
+
+        root.addLayout(shell, stretch=1)
         root.addWidget(self._build_footer())
 
         # Quick-access drawer (floating overlay, built after central widget layout is done)
@@ -417,7 +451,12 @@ class MainWindow(QMainWindow):
         self._quiz_hide_sig.connect(self._hide_quiz)
         self._review_sig.connect(self._show_review)
         self._aircontrol_sig.connect(self._open_aircontrol)
+        self._ultron_status_sig.connect(self._update_ultron_status)
+        self._workspace_mode_sig.connect(self._set_workspace_mode)
+        self.on_ultron_stop = None
+        self._ui_ref = None
         self._aircontrol_overlay = None
+        self._init_ultron_status_pill()
         self._cam_stop = threading.Event()
 
         # Camera preview overlay (child of central widget, positioned in resizeEvent)
@@ -1169,6 +1208,8 @@ class MainWindow(QMainWindow):
         # Clipboard panel — bottom-center
         if hasattr(self, '_clipboard_panel') and self._clipboard_panel.isVisible():
             self._position_clipboard_panel()
+        if hasattr(self, '_ultron_pill') and self._ultron_pill is not None:
+            self._position_ultron_pill()
         # Quick drawer — reposition if open
         if hasattr(self, '_quick_drawer') and self._quick_drawer.isVisible():
             self._position_quick_drawer()
@@ -1257,6 +1298,16 @@ class MainWindow(QMainWindow):
 
         self._state_chip = StateChip()
         lay.addWidget(self._state_chip)
+
+        # Compact clickable VISION mode indicator (JARVIS / ULTRON RESTRICTED)
+        self._mode_chip = QPushButton("JARVIS", w)
+        self._mode_chip.setFixedHeight(26)
+        self._mode_chip.setFont(px_font(9, QFont.Weight.DemiBold, mono=True, spacing=0.8))
+        self._mode_chip.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._mode_chip.setToolTip("Switch between JARVIS and ULTRON workspaces (never cancels active tasks)")
+        self._mode_chip.clicked.connect(self._toggle_workspace_mode)
+        lay.addWidget(self._mode_chip)
+        self._refresh_mode_chip()
         lay.addStretch()
 
         clock_col = QVBoxLayout()
@@ -1649,6 +1700,7 @@ class MainWindow(QMainWindow):
         _btn("🎧  AUDIO DEVICES", self._open_audio_devices)
         _btn("✋  AIRCONTROL", self._open_aircontrol)
         _btn("🧠  MEMORY", self._open_memory_panel)
+        _btn("◈  VISION CONSOLE", self._open_vision_console)
         _btn("🧩  PLUGINS", self._open_plugin_manager)
         _btn("⚙  PLUGIN SETTINGS", self._open_plugin_settings)
         # The button is built here with the rest of the drawer; the panel behind
@@ -1703,6 +1755,10 @@ class MainWindow(QMainWindow):
         self._hud_btn.clicked.connect(self._toggle_hud_style)
         self._refresh_hud_btn()
 
+        self._ultron_mode_btn = _row(QPushButton())
+        self._ultron_mode_btn.clicked.connect(self._open_vision_console)
+        self._refresh_mode_chip()
+
         w.adjustSize()
         return w
 
@@ -1721,7 +1777,10 @@ class MainWindow(QMainWindow):
                 self._wake_state()
             except Exception:
                 pass
-            self._wake_btns_sig.emit()
+            try:
+                self._wake_btns_sig.emit()
+            except RuntimeError:
+                pass
         threading.Thread(target=work, daemon=True, name="wake-state-warm").start()
 
     def _toggle_drawer(self, checked: bool):
@@ -2840,6 +2899,207 @@ class MainWindow(QMainWindow):
         ov.raise_()
         self._plugin_manager_overlay = ov   # keep a reference so it isn't GC'd
 
+    # ── Compact optional ULTRON RESTRICTED status pill (Phase 6C-3) ──────────
+    def _init_ultron_status_pill(self) -> None:
+        cw = self.centralWidget()
+        pill = QFrame(cw)
+        pill.setObjectName("ultronStatusPill")
+        pill.setStyleSheet(
+            f"QFrame#ultronStatusPill {{ background: {C.PANEL}; "
+            f"border: 1px solid {C.BORDER}; border-radius: 6px; }}"
+        )
+        lay = QHBoxLayout(pill)
+        lay.setContentsMargins(10, 4, 6, 4)
+        lay.setSpacing(8)
+
+        lbl = QLabel("JARVIS · IDLE", pill)
+        lbl.setFont(px_font(9, QFont.Weight.DemiBold, mono=True))
+        lbl.setStyleSheet(f"color: {C.TEXT_DIM}; border: none; background: transparent;")
+        lay.addWidget(lbl)
+
+        btn = QPushButton("STOP", pill)
+        btn.setFont(hud_font(8))
+        btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn.setStyleSheet(
+            f"QPushButton {{ background: {C.PANEL}; color: {C.RED}; "
+            f"border: 1px solid {C.RED}; border-radius: 4px; padding: 2px 8px; }}"
+            f"QPushButton:hover {{ background: {C.RED}; color: {C.BG}; }}"
+        )
+        btn.clicked.connect(self._on_ultron_stop_clicked)
+        btn.hide()
+        lay.addWidget(btn)
+
+        self._ultron_pill = pill
+        self._ultron_lbl = lbl
+        self._ultron_stop_btn = btn
+        pill.hide()
+
+    def _position_ultron_pill(self) -> None:
+        pill = getattr(self, "_ultron_pill", None)
+        cw = self.centralWidget()
+        if pill is None or cw is None:
+            return
+        center = getattr(self, "_center_split", None)
+        if center is not None and center.isVisible() and center.width() > 200:
+            origin = center.mapTo(cw, center.rect().topLeft())
+            max_w = max(220, center.width() - 32)
+            pill.setMaximumWidth(max_w)
+            pill.adjustSize()
+            pw = min(pill.width(), max_w)
+            ph = pill.sizeHint().height()
+            x = origin.x() + max(16, (center.width() - pw) // 2)
+            # Place below the "VOICE INTERFACE" title line so there is zero overlap at 1160px+.
+            y = origin.y() + 40
+            pill.setGeometry(x, y, pw, ph)
+            return
+        pill.setMaximumWidth(max(220, cw.width() - 120))
+        pill.adjustSize()
+        nav_w = self._nav_rail.width() if hasattr(self, "_nav_rail") else 0
+        avail_w = max(pill.width(), cw.width() - nav_w)
+        x = nav_w + max(12, (avail_w - pill.width()) // 2)
+        y = 104
+        pill.setGeometry(x, y, pill.width(), pill.height())
+
+    def _on_ultron_stop_clicked(self) -> None:
+        cb = getattr(self, "on_ultron_stop", None)
+        if callable(cb):
+            try:
+                cb()
+            except Exception as exc:
+                self._log.append_log(f"ERR: ULTRON stop failed — {exc}")
+
+    def _set_workspace_mode(self, idx: int) -> None:
+        """Non-destructive dual-mode workspace switch (0=JARVIS, 1=ULTRON)."""
+        target = 1 if int(idx) == 1 else 0
+        stack = getattr(self, "_mode_stack", None)
+        if stack is not None:
+            stack.setCurrentIndex(target)
+        rail = getattr(self, "_nav_rail", None)
+        if rail is not None:
+            rail.set_active_mode(target)
+        if target == 1 and hasattr(self, "_ultron_workspace"):
+            self._ultron_workspace.refresh()
+        pill = getattr(self, "_ultron_pill", None)
+        if pill is not None:
+            ws = getattr(self, "_ultron_workspace", None)
+            if target == 1:
+                pill.hide()
+            elif ws is not None and ws._active_running:
+                self._position_ultron_pill()
+                pill.show()
+                pill.raise_()
+        self._refresh_mode_chip()
+
+    def _toggle_workspace_mode(self) -> None:
+        stack = getattr(self, "_mode_stack", None)
+        cur = stack.currentIndex() if stack is not None else 0
+        self._set_workspace_mode(0 if cur == 1 else 1)
+
+    def _dispatch_ultron_task(self, goal: str, redirect: bool) -> None:
+        """Dispatch a desktop task via existing actions.vision_task off the Qt thread."""
+        ui_ref = getattr(self, "_ui_ref", None)
+        win = self
+
+        class _WinPlayerShim:
+            def set_ultron_status(self, mode: str, state: str, detail: str = "") -> None:
+                win._ultron_status_sig.emit(str(mode), str(state), str(detail))
+            def write_log(self, text: str) -> None:
+                win._log_sig.emit(str(text))
+
+        player = ui_ref if ui_ref is not None else _WinPlayerShim()
+
+        def _worker() -> None:
+            try:
+                from actions import vision_task as vt
+                res = vt.run_desktop_task(goal, redirect=redirect, player=player)
+                win._log_sig.emit(f"SYS: {res}")
+            except Exception as exc:
+                win._ultron_status_sig.emit("JARVIS", "ERROR", f"{type(exc).__name__}: {exc}")
+
+        threading.Thread(target=_worker, daemon=True, name="vision-ui-dispatch").start()
+
+    def _update_ultron_status(self, mode: str, state: str, detail: str) -> None:
+        pill = getattr(self, "_ultron_pill", None)
+        if pill is None:
+            return
+        m = str(mode or "JARVIS").upper()
+        s = str(state or "IDLE").upper()
+        d = str(detail or "").strip()
+        ws = getattr(self, "_ultron_workspace", None)
+        if ws is not None:
+            ws.update_status(m, s, d)
+        active = s in ("STARTING", "RUNNING", "OBSERVE", "UNDERSTAND", "PLAN", "STREAM", "EXECUTE", "VERIFY", "RECOVER", "CONTINUE")
+        pulse = getattr(self, "_pulse_bar", None)
+        if pulse is not None:
+            if s in ("FAILED", "CANCELLED", "BLOCKED", "ERROR"):
+                pulse.set_activity("error")
+            elif m.startswith("ULTRON") and active:
+                pulse.set_activity("ultron_active")
+            else:
+                pulse.set_activity("idle")
+        if m == "JARVIS" and s in ("IDLE", "DISABLED"):
+            pill.hide()
+            return
+        short = f"{m} · {s}" + (f" — {d[:48]}" if d else "")
+        self._ultron_lbl.setText(short)
+        color = C.RED if s in ("FAILED", "CANCELLED", "BLOCKED", "ERROR") else (
+            C.ACC if m.startswith("ULTRON") else C.TEXT_DIM
+        )
+        self._ultron_lbl.setStyleSheet(f"color: {color}; border: none; background: transparent;")
+        self._ultron_stop_btn.setVisible(active)
+        self._refresh_mode_chip(active_ultron=(m.startswith("ULTRON") and active))
+        stack = getattr(self, "_mode_stack", None)
+        if stack is not None and stack.currentIndex() == 1:
+            # ULTRON workspace already renders the live status banner & Stop task button.
+            pill.hide()
+            return
+        self._position_ultron_pill()
+        pill.show()
+        pill.raise_()
+
+    def _refresh_mode_chip(self, active_ultron: bool | None = None) -> None:
+        try:
+            from memory.config_manager import get_ultron_enabled
+            enabled = bool(get_ultron_enabled())
+        except Exception:
+            enabled = False
+        chip = getattr(self, "_mode_chip", None)
+        if chip is not None:
+            if active_ultron or enabled:
+                chip.setText("ULTRON · RESTRICTED" if active_ultron else "ULTRON · READY")
+                chip.setStyleSheet(
+                    f"QPushButton {{ background: {C.PANEL}; color: {C.ACC}; "
+                    f"border: 1px solid {C.ACC}; border-radius: 5px; padding: 2px 10px; }}"
+                    f"QPushButton:hover {{ background: {C.BAR_BG}; }}"
+                )
+            else:
+                chip.setText("JARVIS")
+                chip.setStyleSheet(
+                    f"QPushButton {{ background: {C.PANEL}; color: {C.PRI}; "
+                    f"border: 1px solid {C.BORDER}; border-radius: 5px; padding: 2px 10px; }}"
+                    f"QPushButton:hover {{ border-color: {C.PRI}; }}"
+                )
+        mbtn = getattr(self, "_ultron_mode_btn", None)
+        if mbtn is not None:
+            mbtn.setText(f"◈  ULTRON: {'RESTRICTED' if enabled else 'OFF'}")
+            mbtn.setStyleSheet(self._BTN_PRI if enabled else self._BTN_DIM)
+
+    def _open_vision_console(self) -> None:
+        from gui.vision_panel import VisionConsoleOverlay
+        old = getattr(self, "_vision_overlay", None)
+        if old is not None and old.isVisible():
+            old.refresh()
+            old.raise_()
+            return
+        ov = VisionConsoleOverlay(parent=self.centralWidget())
+        ov.mode_changed.connect(lambda _v: self._refresh_mode_chip())
+        ov.open_providers_requested.connect(lambda: (ov._close(), self._open_providers()))
+        ov.stop_requested.connect(self._on_ultron_stop_clicked)
+        self._centre_overlay(ov)
+        ov.show()
+        ov.raise_()
+        self._vision_overlay = ov
+
     def _open_plugin_settings(self):
         sections = self.get_plugin_settings() if self.get_plugin_settings else []
         cw = self.centralWidget()
@@ -2928,6 +3188,17 @@ class MainWindow(QMainWindow):
         self.hud.speaking = (state == "SPEAKING")
         if hasattr(self, "_state_chip"):
             self._state_chip.set_state(state)
+        pulse = getattr(self, "_pulse_bar", None)
+        if pulse is not None and pulse._mode != "ultron_active":
+            st = str(state or "").upper()
+            if st == "SPEAKING":
+                pulse.set_activity("speaking")
+            elif st == "LISTENING":
+                pulse.set_activity("listening")
+            elif st in ("THINKING", "PROCESSING", "INITIALISING"):
+                pulse.set_activity("thinking")
+            else:
+                pulse.set_activity("idle")
 
     def _check_config(self) -> bool:
         d = _read_full_config()

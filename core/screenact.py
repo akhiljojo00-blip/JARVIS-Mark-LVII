@@ -106,6 +106,53 @@ ASCII_INTERVAL = 0.012
 
 
 # ---------------------------------------------------------------------------
+# Cooperative emergency halt hook (set by ULTRON stop watcher during a run).
+# Checked before clicks, keystrokes, scrolls, drags, and between typing batches
+# so Esc-twice or mouse takeover aborts mid-action instead of finishing input.
+# ---------------------------------------------------------------------------
+_halt_fn: Any = None
+
+
+def set_halt_fn(fn: Any) -> None:
+    """Install a zero-arg callable returning True when input must stop immediately."""
+    global _halt_fn
+    _halt_fn = fn
+
+
+def is_halted() -> bool:
+    """True when a stop watcher has requested immediate actuation halt."""
+    fn = _halt_fn
+    if fn is None:
+        return False
+    try:
+        return bool(fn())
+    except Exception:
+        return False
+
+
+def _verify_typed(target: Optional[Target], expected: str) -> Optional[bool]:
+    """Read back the field's text via UIA ValuePattern after typing/pasting.
+
+    Returns True if expected appears in the field, False if readable and missing,
+    or None if the control could not be inspected.
+    """
+    if target is None:
+        return None
+    try:
+        from core import screenview
+        pt = Point.from_element(target) if isinstance(target, Element) else target
+        val = screenview.read_element_value(pt.x, pt.y)
+        if val is None:
+            return None
+        needle = expected.strip()
+        if not needle:
+            return True
+        return needle[:40] in val
+    except Exception:
+        return None
+
+
+# ---------------------------------------------------------------------------
 # Targets
 # ---------------------------------------------------------------------------
 @dataclass(frozen=True)
@@ -374,8 +421,13 @@ def _occluding_process(point: Point) -> str:
         return ""
 
 
-def _move_to(point: Point) -> None:
+def _move_to(point: Point, *, fast_mode: bool = False) -> None:
+    if fast_mode:
+        pyautogui.moveTo(point.x, point.y, duration=0.0)
+        return
     pyautogui.moveTo(point.x, point.y, duration=MOVE_S)
+    if is_halted():
+        return
     if HOVER_S:
         time.sleep(HOVER_S)
 
@@ -384,7 +436,7 @@ def _move_to(point: Point) -> None:
 # Pointer
 # ---------------------------------------------------------------------------
 def click(target: Target, *, button: str = "left", clicks: int = 1,
-          expect_process: str = "") -> Act:
+          expect_process: str = "", fast_mode: bool = False) -> Act:
     """Click a control.
 
     `expect_process` is the executable the caller believes owns this control.
@@ -395,6 +447,9 @@ def click(target: Target, *, button: str = "left", clicks: int = 1,
     action = {1: "click", 2: "double_click", 3: "triple_click"}.get(clicks, "click")
     if button == "right":
         action = "right_click"
+
+    if is_halted():
+        return _fail(action, "aborted by emergency stop")
 
     ok, why = available()
     if not ok:
@@ -407,7 +462,12 @@ def click(target: Target, *, button: str = "left", clicks: int = 1,
 
     warnings: list[str] = _aim_warnings(target)
     try:
-        _move_to(point)
+        _move_to(point, fast_mode=fast_mode)
+
+        if is_halted():
+            return _fail(action, "aborted by emergency stop",
+                         target=point.label, origin=point.origin,
+                         point=(point.x, point.y))
 
         if _lands_on_self(point.x, point.y):
             return _fail(action, SELF_POINT, target=point.label,
@@ -422,7 +482,8 @@ def click(target: Target, *, button: str = "left", clicks: int = 1,
 
         pyautogui.click(button=button, clicks=max(1, clicks),
                         interval=0.06 if clicks > 1 else 0.0)
-        time.sleep(AFTER_CLICK_S)
+        if not fast_mode:
+            time.sleep(AFTER_CLICK_S)
     except Exception as e:
         if type(e).__name__ == "FailSafeException":
             return _fail(action, "aborted by the mouse-corner failsafe",
@@ -445,7 +506,7 @@ def right_click(target: Target, **kw) -> Act:
     return click(target, button="right", **kw)
 
 
-def hover(target: Target) -> Act:
+def hover(target: Target, *, fast_mode: bool = False) -> Act:
     """Move the cursor onto something without pressing anything.
 
     Menus that open on hover, tooltips that hold the only readable label, a
@@ -453,6 +514,8 @@ def hover(target: Target) -> Act:
     them need this, and none of them needs a click that might commit to
     something.
     """
+    if is_halted():
+        return _fail("hover", "aborted by emergency stop")
     ok, why = available()
     if not ok:
         return _fail("hover", why)
@@ -461,7 +524,11 @@ def hover(target: Target) -> Act:
         return refusal
     assert point is not None
     try:
-        _move_to(point)
+        _move_to(point, fast_mode=fast_mode)
+        if is_halted():
+            return _fail("hover", "aborted by emergency stop",
+                         target=point.label, origin=point.origin,
+                         point=(point.x, point.y))
     except Exception as e:
         return _fail("hover", f"the cursor could not be moved: {e}",
                      target=point.label, origin=point.origin)
@@ -470,6 +537,8 @@ def hover(target: Target) -> Act:
 
 
 def drag(start: Target, end: Target, *, duration: float = 0.45) -> Act:
+    if is_halted():
+        return _fail("drag", "aborted by emergency stop")
     ok, why = available()
     if not ok:
         return _fail("drag", why)
@@ -482,21 +551,36 @@ def drag(start: Target, end: Target, *, duration: float = 0.45) -> Act:
         return refusal
     assert a is not None and b is not None
 
+    dragging = False
     try:
         # The destination is checked before anything is pressed: a drag that
         # has started cannot be taken back halfway.
         if _lands_on_self(b.x, b.y):
             return _fail("drag", SELF_POINT, target=b.label, origin=b.origin)
         pyautogui.moveTo(a.x, a.y, duration=MOVE_S)
+        if is_halted():
+            return _fail("drag", "aborted by emergency stop",
+                         target=a.label, origin=a.origin, point=(a.x, a.y))
         if _lands_on_self(a.x, a.y):
             return _fail("drag", SELF_POINT, target=a.label, origin=a.origin)
         time.sleep(HOVER_S)
+        if is_halted():
+            return _fail("drag", "aborted by emergency stop",
+                         target=a.label, origin=a.origin, point=(a.x, a.y))
+        dragging = True
         pyautogui.dragTo(b.x, b.y, duration=max(0.1, duration), button="left")
+        dragging = False
     except Exception as e:
         if type(e).__name__ == "FailSafeException":
             return _fail("drag", "aborted by the mouse-corner failsafe")
         return _fail("drag", f"the drag could not be delivered: {e}",
                      target=a.label, origin=a.origin)
+    finally:
+        if dragging:
+            try:
+                pyautogui.mouseUp(button="left")
+            except Exception:
+                pass
     return Act(ok=True, action="drag", target=a.label, origin=a.origin,
                point=(b.x, b.y), detail=f"{a.x},{a.y} -> {b.x},{b.y}")
 
@@ -542,6 +626,8 @@ def scroll(direction: str = "down", amount: int = 3, *,
     whichever of the two the pointer is over, and an agent that scrolls the
     wrong panel then reports that the item it wanted is still not visible.
     """
+    if is_halted():
+        return _fail("scroll", "aborted by emergency stop")
     ok, why = available()
     if not ok:
         return _fail("scroll", why)
@@ -560,6 +646,8 @@ def scroll(direction: str = "down", amount: int = 3, *,
         if _lands_on_self(point.x, point.y):
             return _fail("scroll", SELF_POINT, target=label, origin=origin)
 
+    if is_halted():
+        return _fail("scroll", "aborted by emergency stop", target=label, origin=origin)
     clicks = max(1, min(20, int(amount or 3)))
     try:
         _wheel(str(direction or "down"), clicks)
@@ -624,6 +712,8 @@ def normalise_key(name: str) -> str:
 
 def press(keys: str, *, presses: int = 1) -> Act:
     """A key or a chord: "enter", "esc", "ctrl+s", "alt+tab", "ctrl+shift+n"."""
+    if is_halted():
+        return _fail("press", "aborted by emergency stop")
     ok, why = available()
     if not ok:
         return _fail("press", why)
@@ -637,6 +727,8 @@ def press(keys: str, *, presses: int = 1) -> Act:
     presses = max(1, min(50, int(presses or 1)))
     try:
         for _ in range(presses):
+            if is_halted():
+                return _fail("press", "aborted by emergency stop", target="+".join(parts))
             if len(parts) == 1:
                 pyautogui.press(parts[0])
             else:
@@ -664,7 +756,8 @@ def _is_ascii(text: str) -> bool:
 
 
 def type_text(text: str, *, target: Optional[Target] = None,
-              clear_first: bool = False) -> Act:
+              clear_first: bool = False, fast_mode: bool = False,
+              verify: bool = False) -> Act:
     """Type into the focused field, or into `target` after clicking it.
 
     TEXT IS SENT AS CHARACTERS, NOT AS KEYS
@@ -695,6 +788,8 @@ def type_text(text: str, *, target: Optional[Target] = None,
     A field the platform marks as secret is refused before any of this, and
     that refusal has no override.
     """
+    if is_halted():
+        return _fail("type", "aborted by emergency stop")
     ok, why = available()
     if not ok:
         return _fail("type", why)
@@ -709,11 +804,12 @@ def type_text(text: str, *, target: Optional[Target] = None,
             return refusal
         assert point is not None
         label, origin = point.label, point.origin
-        clicked = click(target)
+        clicked = click(target, fast_mode=fast_mode)
         if not clicked.ok:
             return _fail("type", f"the field could not be focused: {clicked.error}",
                          target=label, origin=origin)
-        time.sleep(HOVER_S)
+        if not fast_mode:
+            time.sleep(HOVER_S)
     elif _self_has_keyboard():
         return _fail("type", SELF_FOCUS)
 
@@ -736,6 +832,13 @@ def type_text(text: str, *, target: Optional[Target] = None,
     if error:
         return _fail("type", f"the text could not be typed: {error}",
                      target=label, origin=origin)
+
+    if verify and target is not None:
+        verified = _verify_typed(target, text)
+        if verified is False:
+            warnings.append("post-write readback did not match typed text")
+        elif verified is True:
+            how = f"{how}, verified"
 
     shown = text if len(text) <= 40 else text[:40] + "..."
     return Act(ok=True, action="type", target=label, origin=origin,
@@ -836,6 +939,8 @@ def _type_windows(text: str) -> Optional[str]:
     # message queue slowly drops characters from one enormous burst.
     batch = 64
     for start in range(0, len(records), batch):
+        if is_halted():
+            return "aborted by emergency stop"
         chunk = records[start:start + batch]
         array = (INPUT * len(chunk))(*chunk)
         sent = user32.SendInput(len(chunk), array, ctypes.sizeof(INPUT))
@@ -959,6 +1064,8 @@ def focus_app(name: str) -> Act:
     mean" would be one too many, and the second one would be the one without
     the guards.
     """
+    if is_halted():
+        return _fail("focus_app", "aborted by emergency stop", target=name)
     ok, why = available()
     if not ok:
         return _fail("focus_app", why)
@@ -968,6 +1075,8 @@ def focus_app(name: str) -> Act:
         if not matches:
             return _fail("focus_app", f"nothing called {name!r} appears to be running",
                          target=name)
+        if is_halted():
+            return _fail("focus_app", "aborted by emergency stop", target=name)
         if appidentity.focus(matches[0]):
             return Act(ok=True, action="focus_app", target=name,
                        detail="window raised")

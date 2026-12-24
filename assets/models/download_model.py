@@ -77,9 +77,8 @@ def ensure_model(force: bool = False, verbose: bool = True) -> Path:
 
 
 if __name__ == "__main__":
-    force_download = "--force" in sys.argv[1:]
     try:
-        ensure_model(force=force_download, verbose=True)
+        ensure_model(force=True, verbose=True)
     except Exception as err:
         print(f"Error: {err}", file=sys.stderr)
         sys.exit(1)

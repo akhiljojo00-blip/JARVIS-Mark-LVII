@@ -914,13 +914,203 @@ def _foreground_linux() -> tuple[str, str, int, Any]:
 # ---------------------------------------------------------------------------
 # Backend 1 — Windows UI Automation
 #
-# pywinauto is already a dependency, but its friendly wrappers are not what we
-# want: `descendants()` builds a full wrapper object per control and walks the
-# whole tree before returning, so there is no way to stop when the budget is
-# gone. We walk UIAElementInfo ourselves, which is the layer underneath, and
-# check the clock at every node.
+# Bulk-cached UI Automation read (single BuildUpdatedCache COM call with
+# TreeScope=7 and RawViewCondition + IsOffscreen==False) drastically cuts
+# cross-process COM overhead compared to walking UIAElementInfo.children() node
+# by node. Falls back cleanly to the bounded BFS walk if COM cache creation
+# fails on a particular window or environment.
 # ---------------------------------------------------------------------------
-def _scan_windows(hwnd: Any, scale: float, deadline: float) -> list[Element]:
+_UIA_CTRL_TYPE_MAP = {
+    50000: ROLE_BUTTON,     # Button
+    50002: ROLE_CHECKBOX,   # CheckBox
+    50003: ROLE_COMBOBOX,   # ComboBox
+    50004: ROLE_EDIT,       # Edit
+    50005: ROLE_LINK,       # Hyperlink
+    50006: ROLE_IMAGE,      # Image
+    50007: ROLE_LISTITEM,   # ListItem
+    50008: ROLE_LIST,       # List
+    50009: ROLE_MENU,       # Menu
+    50010: ROLE_MENU,       # MenuBar
+    50011: ROLE_MENUITEM,   # MenuItem
+    50012: ROLE_PROGRESS,   # ProgressBar
+    50013: ROLE_RADIO,      # RadioButton
+    50014: ROLE_SCROLLBAR,  # ScrollBar
+    50015: ROLE_SLIDER,     # Slider
+    50016: ROLE_SLIDER,     # Spinner
+    50017: ROLE_TEXT,       # StatusBar
+    50018: ROLE_LIST,       # Tab
+    50019: ROLE_TAB,        # TabItem
+    50020: ROLE_TEXT,       # Text
+    50021: ROLE_TOOLBAR,    # ToolBar
+    50023: ROLE_TREE,       # Tree
+    50024: ROLE_TREEITEM,   # TreeItem
+    50025: ROLE_GROUP,      # Custom
+    50026: ROLE_GROUP,      # Group
+    50028: ROLE_TABLE,      # DataGrid
+    50029: ROLE_LISTITEM,   # DataItem
+    50030: ROLE_TEXT,       # Document
+    50031: ROLE_BUTTON,     # SplitButton
+    50032: ROLE_WINDOW,     # Window
+    50033: ROLE_GROUP,      # Pane
+    50034: ROLE_ROW,        # Header
+    50035: ROLE_CELL,       # HeaderItem
+    50036: ROLE_TABLE,      # Table
+    50037: ROLE_WINDOW,     # TitleBar
+}
+
+# Fixed UIA property IDs for bulk CacheRequest.
+_PROP_BOUNDING_RECT = 30001
+_PROP_CONTROL_TYPE = 30003
+_PROP_NAME = 30005
+_PROP_HAS_KB_FOCUS = 30008
+_PROP_IS_ENABLED = 30010
+_PROP_IS_PASSWORD = 30019
+_PROP_IS_OFFSCREEN = 30022
+_PROP_VALUE_VALUE = 30045
+_CACHE_PROPS = (
+    _PROP_BOUNDING_RECT,
+    _PROP_CONTROL_TYPE,
+    _PROP_NAME,
+    _PROP_HAS_KB_FOCUS,
+    _PROP_IS_ENABLED,
+    _PROP_IS_PASSWORD,
+    _PROP_IS_OFFSCREEN,
+)
+_TREESCOPE_SUBTREE = 7  # Element(1) | Children(2) | Descendants(4)
+
+
+def _scan_windows_cached(hwnd: Any, scale: float, deadline: float) -> list[Element]:
+    """Single-call UIA snapshot via IUIAutomation CacheRequest."""
+    from pywinauto.uia_defines import IUIA
+
+    iu = IUIA().iuia
+    req = iu.CreateCacheRequest()
+    for pid in _CACHE_PROPS:
+        req.AddProperty(pid)
+    req.TreeScope = _TREESCOPE_SUBTREE
+    # RawViewCondition exposes browser address bar & chrome controls.
+    req.TreeFilter = iu.CreateAndCondition(
+        iu.RawViewCondition,
+        iu.CreatePropertyCondition(_PROP_IS_OFFSCREEN, False),
+    )
+
+    root_raw = iu.ElementFromHandle(int(hwnd))
+    if not root_raw:
+        return []
+    cached_root = root_raw.BuildUpdatedCache(req)
+
+    # Read window bounding box once (physical coords) to clip off-window links.
+    try:
+        wr = cached_root.CachedBoundingRectangle
+        w_left, w_top, w_right, w_bottom = int(wr.left), int(wr.top), int(wr.right), int(wr.bottom)
+        has_win_box = (w_right > w_left and w_bottom > w_top)
+    except Exception:
+        w_left = w_top = w_right = w_bottom = 0
+        has_win_box = False
+
+    els: list[Element] = []
+    web: list[Element] = []
+    # Stack of (cached_element, depth, in_page)
+    stack: list[tuple[Any, int, bool]] = [(cached_root, 0, False)]
+    visited = 0
+
+    while stack and (len(els) + len(web)) < MAX_ELEMENTS:
+        if time.monotonic() > deadline:
+            raise TimeoutError("accessibility scan exceeded its budget")
+        visited += 1
+        if visited % 100 == 0:
+            time.sleep(0.001)
+
+        node, depth, in_page = stack.pop()
+        if depth > MAX_DEPTH:
+            continue
+
+        try:
+            ctype = int(node.CachedControlType or 0)
+        except Exception:
+            ctype = 0
+        role = _UIA_CTRL_TYPE_MAP.get(ctype, ROLE_OTHER)
+
+        try:
+            r = node.CachedBoundingRectangle
+            left, top, right, bottom = int(r.left), int(r.top), int(r.right), int(r.bottom)
+        except Exception:
+            left = top = right = bottom = 0
+
+        width, height = right - left, bottom - top
+        cx, cy = (left + right) // 2, (top + bottom) // 2
+        inside_win = (not has_win_box) or (w_left <= cx <= w_right and w_top <= cy <= w_bottom)
+
+        if width >= MIN_SIZE_PX and height >= MIN_SIZE_PX and inside_win:
+            try:
+                name = str(node.CachedName or "")
+            except Exception:
+                name = ""
+            try:
+                enabled = bool(node.CachedIsEnabled)
+            except Exception:
+                enabled = True
+            try:
+                focused = bool(node.CachedHasKeyboardFocus)
+            except Exception:
+                focused = False
+            try:
+                protected = bool(node.CachedIsPassword)
+            except Exception:
+                protected = False
+
+            # Never fetch or cache secret field values across COM.
+            # _PROP_VALUE_VALUE is intentionally excluded from _CACHE_PROPS and
+            # read on demand only for non-password textual controls.
+            value = ""
+            if not protected and role in _TEXTUAL_ROLES:
+                try:
+                    raw_val = node.GetCurrentPropertyValue(_PROP_VALUE_VALUE)
+                    if isinstance(raw_val, str) and raw_val and raw_val != name:
+                        value = raw_val[:_UIA_TEXT_LIMIT]
+                except Exception:
+                    value = ""
+
+            if ctype == 50030:  # DocumentControl marks web/page content region
+                in_page = True
+
+            if not (depth > 0 and not name and not value and role in (ROLE_OTHER, ROLE_GROUP)):
+                item = Element(
+                    eid=0, role=role, name=name, value=value,
+                    left=int(round(left * scale)), top=int(round(top * scale)),
+                    width=int(round(width * scale)), height=int(round(height * scale)),
+                    enabled=enabled, focused=focused,
+                    scrollable=role in (ROLE_LIST, ROLE_TABLE, ROLE_TREE, ROLE_GROUP),
+                    depth=depth, protected=protected,
+                )
+                if in_page:
+                    web.append(item)
+                else:
+                    els.append(item)
+
+        if depth < MAX_DEPTH:
+            try:
+                kids = node.GetCachedChildren()
+                if kids:
+                    for i in range(kids.Length - 1, -1, -1):
+                        stack.append((kids.GetElement(i), depth + 1, in_page))
+            except Exception:
+                pass
+
+    # Browser page-first ordering: content controls appear before tab/toolbar chrome.
+    ordered = (web + els) if web else els
+    return [
+        Element(
+            eid=idx, role=e.role, name=e.name, value=e.value,
+            left=e.left, top=e.top, width=e.width, height=e.height,
+            enabled=e.enabled, focused=e.focused, scrollable=e.scrollable,
+            depth=e.depth, protected=e.protected,
+        )
+        for idx, e in enumerate(ordered)
+    ]
+
+
+def _scan_windows_bfs(hwnd: Any, scale: float, deadline: float) -> list[Element]:
     from pywinauto.uia_element_info import UIAElementInfo
 
     root = UIAElementInfo(hwnd)
@@ -934,15 +1124,6 @@ def _scan_windows(hwnd: Any, scale: float, deadline: float) -> list[Element]:
         if time.monotonic() > deadline:
             raise TimeoutError("accessibility scan exceeded its budget")
 
-        # Let everything else breathe, every so often.
-        #
-        # A tree walk is hundreds of cross-process calls in a tight Python loop,
-        # and this runs on a worker thread inside an application that is also
-        # streaming audio and animating a face at fifty frames a second. Without
-        # a yield the walk holds the interpreter for as long as it runs and the
-        # user hears it: the voice stutters and the HUD goes stiff. Sleeping for
-        # a millisecond every fiftieth node costs a few milliseconds per scan and
-        # gives the audio thread its turn.
         visited += 1
         if visited % 50 == 0:
             time.sleep(0.001)
@@ -961,6 +1142,122 @@ def _scan_windows(hwnd: Any, scale: float, deadline: float) -> list[Element]:
             frontier.append((child, depth + 1))
 
     return out
+
+
+def _scan_windows(hwnd: Any, scale: float, deadline: float) -> list[Element]:
+    """Read a Windows hwnd via bulk CacheRequest, falling back to BFS walk."""
+    try:
+        cached = _scan_windows_cached(hwnd, scale, deadline)
+        if cached:
+            return cached
+    except TimeoutError:
+        raise
+    except Exception:
+        pass
+    return _scan_windows_bfs(hwnd, scale, deadline)
+
+
+def element_at(x: int, y: int) -> Optional[Element]:
+    """Return the accessibility Element under logical point (x, y), or None.
+
+    Used by bare-point safety checks (`lookUnder`) before clicking vision-guessed
+    coordinates. Never raises; clears secret values at source.
+    """
+    if _OS != "windows" or not _HAS_PYWINAUTO:
+        return None
+    try:
+        from ctypes import wintypes
+        from pywinauto.uia_defines import IUIA
+
+        scale = _physical_to_logical()
+        inv = (1.0 / scale) if scale > 0 else 1.0
+        px, py = int(round(x * inv)), int(round(y * inv))
+        iu = IUIA().iuia
+        raw = iu.ElementFromPoint(wintypes.POINT(px, py))
+        if not raw:
+            return None
+        ctype = int(raw.CurrentControlType or 0)
+        role = _UIA_CTRL_TYPE_MAP.get(ctype, ROLE_OTHER)
+        protected = bool(raw.CurrentIsPassword)
+        name = str(raw.CurrentName or "")
+        enabled = bool(raw.CurrentIsEnabled)
+        rect = raw.CurrentBoundingRectangle
+        left, top, right, bottom = int(rect.left), int(rect.top), int(rect.right), int(rect.bottom)
+        value = ""
+        if not protected and role in _TEXTUAL_ROLES:
+            try:
+                from comtypes.gen import UIAutomationClient as _UIA
+                pat = raw.GetCurrentPattern(_UIA_VALUE_PATTERN)
+                if pat:
+                    txt = pat.QueryInterface(_UIA.IUIAutomationValuePattern).CurrentValue
+                    if isinstance(txt, str) and txt and txt != name:
+                        value = txt[:_UIA_TEXT_LIMIT]
+            except Exception:
+                value = ""
+        return Element(
+            eid=0, role=role, name=name, value=value,
+            left=int(round(left * scale)), top=int(round(top * scale)),
+            width=max(0, int(round((right - left) * scale))),
+            height=max(0, int(round((bottom - top) * scale))),
+            enabled=enabled, protected=protected,
+        )
+    except Exception:
+        return None
+
+
+def read_element_value(x: int, y: int) -> Optional[str]:
+    """Read ValuePattern text at logical point (x, y). None if unavailable or secret."""
+    el = element_at(x, y)
+    if el is None or el.protected:
+        return None
+    return el.value
+
+
+def focused_caret() -> dict[str, Any]:
+    """Return Win32 GUIThreadInfo caret & focus metadata for the foreground window."""
+    if _OS != "windows":
+        return {"hwnd": 0, "caret_hwnd": 0, "focus_hwnd": 0, "rect": None}
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _GUITHREADINFO(ctypes.Structure):
+            _fields_ = [
+                ("cbSize", wintypes.DWORD),
+                ("flags", wintypes.DWORD),
+                ("hwndActive", wintypes.HWND),
+                ("hwndFocus", wintypes.HWND),
+                ("hwndCapture", wintypes.HWND),
+                ("hwndMenuOwner", wintypes.HWND),
+                ("hwndMoveSize", wintypes.HWND),
+                ("hwndCaret", wintypes.HWND),
+                ("rcCaret", wintypes.RECT),
+            ]
+
+        user32 = ctypes.WinDLL("user32")
+        fg = user32.GetForegroundWindow()
+        if not fg:
+            return {"hwnd": 0, "caret_hwnd": 0, "focus_hwnd": 0, "rect": None}
+        tid = user32.GetWindowThreadProcessId(fg, None)
+        info = _GUITHREADINFO()
+        info.cbSize = ctypes.sizeof(_GUITHREADINFO)
+        if not tid or not user32.GetGUIThreadInfo(tid, ctypes.byref(info)):
+            return {"hwnd": int(fg), "caret_hwnd": 0, "focus_hwnd": 0, "rect": None}
+        scale = _physical_to_logical()
+        r = info.rcCaret
+        w, h = r.right - r.left, r.bottom - r.top
+        rect = (
+            int(round(r.left * scale)), int(round(r.top * scale)),
+            int(round(w * scale)), int(round(h * scale)),
+        ) if (w > 0 and h > 0) else None
+        return {
+            "hwnd": int(fg),
+            "caret_hwnd": int(info.hwndCaret or 0),
+            "focus_hwnd": int(info.hwndFocus or 0),
+            "rect": rect,
+        }
+    except Exception:
+        return {"hwnd": 0, "caret_hwnd": 0, "focus_hwnd": 0, "rect": None}
 
 
 # UIA pattern ids. Numbers rather than names because the constants live in a

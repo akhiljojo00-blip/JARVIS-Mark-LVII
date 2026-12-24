@@ -64,6 +64,8 @@ PRESETS: dict[str, str] = {
     "Mistral":              "https://api.mistral.ai/v1",
     "xAI":                  "https://api.x.ai/v1",
     "OpenRouter":           "https://openrouter.ai/api/v1",
+    "NVIDIA NIM":           "https://integrate.api.nvidia.com/v1",
+    "Hugging Face":         "https://router.huggingface.co/v1",
     "Together":             "https://api.together.xyz/v1",
     "Cerebras":             "https://api.cerebras.ai/v1",
     "MiniMax":              "https://api.minimax.io/v1",
@@ -157,6 +159,12 @@ CATALOG = (
     {"id": "openrouter", "label": "OpenRouter",
      "note": "cloud · many models behind one key", "local": False,
      "values": {"base_url": PRESETS["OpenRouter"], **_CLOUD}},
+    {"id": "nvidia",     "label": "NVIDIA NIM",
+     "note": "cloud · integrate.api.nvidia.com · needs a key", "local": False,
+     "values": {"base_url": PRESETS["NVIDIA NIM"], **_CLOUD}},
+    {"id": "huggingface", "label": "Hugging Face",
+     "note": "cloud · router.huggingface.co · needs HF token", "local": False,
+     "values": {"base_url": PRESETS["Hugging Face"], **_CLOUD}},
     {"id": "together",   "label": "Together",
      "note": "cloud · needs a key", "local": False,
      "values": {"base_url": PRESETS["Together"], **_CLOUD}},
@@ -360,10 +368,11 @@ class OpenAICompatLLM:
         self.base = _normalise(cfg.get("base_url") or "")
         self.model = (cfg.get("model") or "").strip()
         self.key = (cfg.get("api_key") or "").strip()
-        if not self.key and "generativelanguage.googleapis.com" in self.base:
-            # The Gemini entry needs no second key: the one Gemini Live already
-            # uses is the natural choice, and a different key pasted here is how
-            # a free-tier project ends up behind a paid one (20 requests a day).
+        allow_jarvis_fb = bool(cfg.get("allow_jarvis_fallback", True))
+        if not self.key and allow_jarvis_fb and "generativelanguage.googleapis.com" in self.base:
+            # The Gemini entry needs no second key for JARVIS mode: the one
+            # Gemini Live already uses is the natural choice. ULTRON passes
+            # allow_jarvis_fallback=False so it NEVER silently borrows it.
             try:
                 from memory.config_manager import get_gemini_key
                 self.key = (get_gemini_key() or "").strip()
@@ -510,7 +519,8 @@ class OpenAICompatLLM:
                     if payload == "[DONE]":
                         break
                     try:
-                        delta = ((json.loads(payload).get("choices") or [{}])[0]
+                        frame = json.loads(payload)
+                        delta = ((frame.get("choices") or [{}])[0]
                                  .get("delta") or {})
                     except Exception:
                         # One malformed frame must not end the answer. Servers
@@ -520,6 +530,8 @@ class OpenAICompatLLM:
                         yield {"text": delta["content"]}
                     if delta.get("tool_calls"):
                         buf.feed(delta["tool_calls"])
+                    if isinstance(frame.get("usage"), dict):
+                        yield {"usage": frame["usage"]}
 
             calls = buf.drain()
             if calls:
@@ -720,7 +732,7 @@ PROVIDER = {
     "id": "openai_compat",
     "kind": "llm",
     "label": "OpenAI-compatible",
-    "hint": "Ollama · LM Studio · llama.cpp · vLLM · Groq · DeepSeek · OpenRouter · OpenAI · MiniMax",
+    "hint": "Ollama · LM Studio · llama.cpp · vLLM · Groq · DeepSeek · OpenRouter · NVIDIA NIM · Hugging Face · xAI · OpenAI · MiniMax",
     # httpx ships with google-genai, so this is always true — checked anyway,
     # because a provider must never raise during discovery.
     "requires": ("httpx",),

@@ -103,6 +103,7 @@ class JarvisUI:
         self._app = QApplication.instance() or QApplication(sys.argv)
         self._app.setStyle("Fusion")
         self._win = MainWindow(face_path)
+        self._win._ui_ref = self
         self.root = _RootShim(self._app)
         self._win.show()
 
@@ -375,6 +376,25 @@ class JarvisUI:
     def show_aircontrol(self) -> None:
         """Thread-safe: open the AirControl overlay panel."""
         self._win._aircontrol_sig.emit()
+
+    @property
+    def on_ultron_stop(self):
+        return getattr(self._win, "on_ultron_stop", None)
+
+    @on_ultron_stop.setter
+    def on_ultron_stop(self, cb):
+        self._win.on_ultron_stop = cb
+
+    def set_ultron_status(self, mode: str, state: str, detail: str = "") -> None:
+        """Thread-safe: update the compact ULTRON status pill on the Qt thread."""
+        self._win._ultron_status_sig.emit(
+            str(mode or "JARVIS"), str(state or "IDLE"), str(detail or "")
+        )
+
+    def set_workspace_mode(self, mode: str) -> None:
+        """Thread-safe: switch between JARVIS and ULTRON workspaces without restart."""
+        idx = 1 if str(mode or "").strip().lower().startswith("ultron") else 0
+        self._win._workspace_mode_sig.emit(idx)
 
     @property
     def assistant_name(self) -> str:

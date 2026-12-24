@@ -903,7 +903,85 @@ class _BrowserSession:
         base = _SEARCH_ENGINES.get(engine.lower(), _SEARCH_ENGINES["google"])
         return await self.go_to(base + query.replace(" ", "+"))
 
+    async def _is_password_el(self, el) -> bool:
+        try:
+            tag_type = str(await el.get_attribute("type") or "").strip().lower()
+            if tag_type == "password":
+                return True
+            ac = str(await el.get_attribute("autocomplete") or "").strip().lower()
+            if ac in ("current-password", "new-password"):
+                return True
+        except Exception:
+            pass
+        return False
+
+    async def _element_fingerprint(self, selector: str = None, text: str = None,
+                                   description: str = None) -> dict:
+        """Capture element identity (label/role/type/href) to detect SPA swaps at same URL."""
+        page = await self._get_page()
+        fp: dict = {"name": str(description or text or ""), "role": "", "type": "", "href": ""}
+        try:
+            el = None
+            if selector:
+                loc = page.locator(selector).first
+                if await loc.count() > 0:
+                    el = loc
+            elif text:
+                loc = page.get_by_text(text, exact=False).first
+                if await loc.count() > 0:
+                    el = loc
+            elif description:
+                for role in ("button", "link", "searchbox", "textbox", "menuitem", "tab"):
+                    loc = page.get_by_role(role, name=description)
+                    if await loc.count() > 0:
+                        el = loc.first
+                        fp["role"] = role
+                        break
+            if el is not None:
+                for attr in ("role", "type", "href", "aria-label"):
+                    v = await el.get_attribute(attr)
+                    if v:
+                        key = "name" if attr == "aria-label" else attr
+                        if key == "name" and fp["name"]:
+                            continue
+                        fp[key] = str(v)[:160]
+                if hasattr(el, "inner_text"):
+                    inner = str(await el.inner_text(timeout=600) or "").strip()
+                    if inner:
+                        fp["name"] = inner[:200]
+        except Exception:
+            pass
+        return fp
+
+    async def _element_accessible_hint(self, selector: str = None, text: str = None,
+                                       description: str = None) -> str:
+        """Best-effort label/text lookup for safety classification (never raises)."""
+        page = await self._get_page()
+        try:
+            if description:
+                return str(description)
+            if text:
+                return str(text)
+            if selector:
+                el = page.locator(selector).first
+                if await el.count() > 0:
+                    parts = []
+                    for attr in ("aria-label", "title", "value", "type", "name"):
+                        v = await el.get_attribute(attr)
+                        if v:
+                            parts.append(str(v))
+                    inner = (await el.inner_text(timeout=800)) if hasattr(el, "inner_text") else ""
+                    if inner:
+                        parts.append(str(inner))
+                    return " ".join(parts).strip()
+        except Exception:
+            pass
+        return str(selector or text or description or "")
+
     async def click(self, selector: str = None, text: str = None) -> str:
+        from core import screenact
+        if screenact.is_halted():
+            return outcome.failed("browser_control", "aborted by emergency stop")
         page = await self._get_page()
         try:
             if text:
@@ -924,11 +1002,21 @@ class _BrowserSession:
 
     async def type_text(self, selector: str = None, text: str = "",
                         clear_first: bool = True) -> str:
+        from core import screenact
+        if screenact.is_halted():
+            return outcome.failed("browser_control", "aborted by emergency stop")
         page = await self._get_page()
         try:
             el = page.locator(selector).first if selector else page.locator(":focus")
+            if await self._is_password_el(el):
+                return outcome.failed(
+                    "browser_control",
+                    "that is a password field; the user must type in it themselves",
+                    selector=selector or ":focus")
             if clear_first:
                 await el.clear()
+            if screenact.is_halted():
+                return outcome.failed("browser_control", "aborted by emergency stop")
             await el.type(text, delay=50)
             # playwright raises when the field is not there, so reaching this
             # line means the text went into a real input.
@@ -937,6 +1025,9 @@ class _BrowserSession:
             return f"Type error: {e}"
 
     async def scroll(self, direction: str = "down", amount: int = 500) -> str:
+        from core import screenact
+        if screenact.is_halted():
+            return outcome.failed("browser_control", "aborted by emergency stop")
         page = await self._get_page()
         try:
             y = amount if direction == "down" else -amount
@@ -946,6 +1037,9 @@ class _BrowserSession:
             return f"Scroll error: {e}"
 
     async def press(self, key: str) -> str:
+        from core import screenact
+        if screenact.is_halted():
+            return outcome.failed("browser_control", "aborted by emergency stop")
         page = await self._get_page()
         try:
             await page.keyboard.press(key)
@@ -966,11 +1060,18 @@ class _BrowserSession:
         return page.url
 
     async def fill_form(self, fields: dict) -> str:
+        from core import screenact
         page    = await self._get_page()
         results = []
         for selector, value in fields.items():
+            if screenact.is_halted():
+                results.append(f"✗ {selector}: aborted by emergency stop")
+                break
             try:
                 el = page.locator(selector).first
+                if await self._is_password_el(el):
+                    results.append(f"✗ {selector}: refused password field")
+                    continue
                 await el.clear()
                 await el.type(str(value), delay=40)
                 results.append(f"✓ {selector}")
@@ -979,6 +1080,9 @@ class _BrowserSession:
         return "Form filled: " + ", ".join(results)
 
     async def smart_click(self, description: str) -> str:
+        from core import screenact
+        if screenact.is_halted():
+            return outcome.failed("browser_control", "aborted by emergency stop")
         page = await self._get_page()
         for role in ("button", "link", "searchbox", "textbox", "menuitem", "tab"):
             try:
@@ -1004,6 +1108,9 @@ class _BrowserSession:
         return f"Could not find element: '{description}'"
 
     async def smart_type(self, description: str, text: str) -> str:
+        from core import screenact
+        if screenact.is_halted():
+            return outcome.failed("browser_control", "aborted by emergency stop")
         page = await self._get_page()
         candidates = [
             ("placeholder", page.get_by_placeholder(description, exact=False)),
@@ -1017,6 +1124,11 @@ class _BrowserSession:
                 el = loc.first
                 if await el.count() == 0:
                     continue
+                if await self._is_password_el(el):
+                    return outcome.failed(
+                        "browser_control",
+                        "that is a password field; the user must type in it themselves",
+                        description=description)
                 await el.clear()
                 await el.type(text, delay=50)
                 return f"Typed into ({method}): '{description}'"
@@ -1034,6 +1146,9 @@ class _BrowserSession:
         return "New tab opened."
 
     async def close_tab(self) -> str:
+        from core import screenact
+        if screenact.is_halted():
+            return outcome.failed("browser_control", "aborted by emergency stop")
         page = self._page
         if page and not page.is_closed():
             ctx   = page.context
@@ -1200,6 +1315,205 @@ def _unknown_action(action: str) -> str:
         valid_actions=", ".join(_ACTIONS))
 
 
+def _normalize_page_url(url: str) -> str:
+    """Strip volatile #fragment while keeping origin, path, and query for target binding."""
+    s = str(url or "").strip()
+    return s.split("#", 1)[0]
+
+
+def _audit_browser(action: str, safety_level: str, result: str, *,
+                   target_summary: str = "", confirm_tier: str = "none",
+                   confirm_outcome: str = "none", args: dict = None,
+                   latency_ms: float = 0.0, error: str = "") -> None:
+    try:
+        from core.ultron import audit
+        audit.get_audit_log().record(
+            f"browser:{action}",
+            mode="browser",
+            origin="browser_control",
+            safety_level=safety_level,
+            confirm_tier=confirm_tier,
+            confirm_outcome=confirm_outcome,
+            target_summary=target_summary,
+            args=args,
+            outcome=result,
+            latency_ms=latency_ms,
+            error=error,
+        )
+    except Exception:
+        pass
+
+
+def _execute_interactive(sess, action: str, params: dict) -> str:
+    if action == "click":
+        return sess.run(sess.click(params.get("selector"), params.get("text")))
+    if action == "type":
+        return sess.run(sess.type_text(
+            params.get("selector"), params.get("text", ""), params.get("clear_first", True)))
+    if action == "scroll":
+        return sess.run(sess.scroll(params.get("direction", "down"), int(params.get("amount", 500))))
+    if action == "fill_form":
+        return sess.run(sess.fill_form(params.get("fields", {})))
+    if action == "smart_click":
+        return sess.run(sess.smart_click(params.get("description", "")))
+    if action == "smart_type":
+        return sess.run(sess.smart_type(params.get("description", ""), params.get("text", "")))
+    if action == "get_text":
+        return sess.run(sess.get_text())
+    if action == "get_url":
+        return sess.run(sess.get_url())
+    if action == "press":
+        return sess.run(sess.press(params.get("key", "Enter")))
+    if action == "close_tab":
+        return sess.run(sess.close_tab())
+    if action == "screenshot":
+        return sess.run(sess.screenshot(params.get("path")))
+    if action == "back":
+        return sess.run(sess.back())
+    if action == "forward":
+        return sess.run(sess.forward())
+    if action == "reload":
+        return sess.run(sess.reload())
+    return _unknown_action(action)
+
+
+def _check_browser_safety(sess, action: str, params: dict, player=None) -> str | None:
+    """Validate foreground page, target risk, password rules, and stop state.
+
+    Returns None when safe to execute immediately, or a tool result string when
+    blocked, halted, or parked behind core.confirm.request().
+    """
+    from core import confirm, screenact
+    from core.ultron import safety
+
+    if screenact.is_halted():
+        _audit_browser(action, "firm", "stopped", target_summary="emergency_stop")
+        return outcome.failed("browser_control", "aborted by emergency stop")
+
+    if action not in ("click", "smart_click", "type", "smart_type", "fill_form", "press", "close_tab"):
+        return None
+
+    page_url = ""
+    try:
+        page_url = _normalize_page_url(sess.run(sess.get_url()))
+    except Exception:
+        page_url = ""
+
+    target_label = ""
+    selector = str(params.get("selector", "") or "")
+    description = str(params.get("description", "") or "")
+    key = str(params.get("key", "") or "")
+
+    if action in ("click", "smart_click"):
+        try:
+            target_label = sess.run(sess._element_accessible_hint(
+                selector=selector or None,
+                text=params.get("text"),
+                description=description or None,
+            ))
+        except Exception:
+            target_label = description or str(params.get("text", "") or selector)
+    elif action in ("type", "smart_type"):
+        target_label = description or selector
+    elif action == "fill_form":
+        fields = params.get("fields") or {}
+        target_label = " ".join(str(k) for k in fields.keys())
+    elif action == "close_tab":
+        target_label = page_url or "active tab"
+
+    # Build a combined browser risk verdict (untrusted page text can only raise risk).
+    verdict = safety.classify_action(
+        action,
+        args=params,
+        target_name=target_label,
+        selector=selector,
+        target_url=page_url,
+        window_title=page_url,
+        keys=key,
+        is_untrusted_source=bool(target_label),
+    )
+
+    if verdict.blocked:
+        _audit_browser(action, verdict.level, "blocked", target_summary=f"{page_url} {target_label}",
+                       args=params, error=verdict.reason)
+        return outcome.failed("browser_control", verdict.reason)
+
+    if not verdict.needs_confirm:
+        return None
+
+    # Snapshot exact action + URL + SPA element fingerprint for post-confirmation revalidation.
+    params_copy = dict(params)
+    expected_url = page_url
+    expected_fp: dict = {}
+    fp_fn = getattr(sess, "_element_fingerprint", None)
+    if callable(fp_fn) and action in ("click", "smart_click"):
+        try:
+            expected_fp = sess.run(fp_fn(
+                selector=selector or None,
+                text=params.get("text"),
+                description=description or None,
+            )) or {}
+        except Exception:
+            expected_fp = {}
+
+    def _revalidate() -> bool:
+        if screenact.is_halted():
+            return False
+        if expected_url:
+            try:
+                now_url = _normalize_page_url(sess.run(sess.get_url()))
+            except Exception:
+                return False
+            if now_url != expected_url:
+                return False
+        # SPA check: even when URL is unchanged, reject if element name/role/type/href changed.
+        if expected_fp and callable(fp_fn) and action in ("click", "smart_click"):
+            try:
+                now_fp = sess.run(fp_fn(
+                    selector=selector or None,
+                    text=params.get("text"),
+                    description=description or None,
+                )) or {}
+            except Exception:
+                return False
+            for k in ("name", "role", "type", "href"):
+                old_v = str(expected_fp.get(k, "") or "").strip().lower()
+                new_v = str(now_fp.get(k, "") or "").strip().lower()
+                if old_v and old_v != new_v:
+                    return False
+        return True
+
+    def _run_approved() -> str:
+        if not _revalidate():
+            _audit_browser(action, verdict.level, "stale_rejected",
+                           target_summary=f"{expected_url} -> changed",
+                           confirm_tier=verdict.level, confirm_outcome="stale_rejected")
+            return outcome.failed("browser_control", "page changed after confirmation; cancelled")
+        res = _execute_interactive(sess, action, params_copy)
+        _audit_browser(action, verdict.level, "executed",
+                       target_summary=f"{expected_url} {target_label}",
+                       confirm_tier=verdict.level, confirm_outcome="executed",
+                       args=params_copy)
+        return res
+
+    title = f"Browser {action}: {(target_label or key or 'active page')[:60]}"
+    detail = f"Site: {expected_url or '(unknown)'}\nReason: {verdict.reason}"
+    msg = confirm.request(
+        f"browser_{action}",
+        title,
+        detail,
+        _run_approved,
+        tier=verdict.level,
+        target_hash=verdict.target_hash,
+        revalidate=_revalidate,
+    )
+    _audit_browser(action, verdict.level, "confirm_pending",
+                   target_summary=f"{expected_url} {target_label}",
+                   confirm_tier=verdict.level, confirm_outcome="pending",
+                   args=params_copy)
+    return msg
+
+
 def browser_control(
     parameters:    dict = None,
     response=None,
@@ -1293,37 +1607,12 @@ def browser_control(
             except Exception as e:
                 print(f"[Browser] Could not resume last page ({last}): {e}")
 
-        if action == "click":
-            result = sess.run(sess.click(params.get("selector"), params.get("text")))
-        elif action == "type":
-            result = sess.run(sess.type_text(
-                params.get("selector"), params.get("text", ""), params.get("clear_first", True)))
-        elif action == "scroll":
-            result = sess.run(sess.scroll(params.get("direction", "down"), int(params.get("amount", 500))))
-        elif action == "fill_form":
-            result = sess.run(sess.fill_form(params.get("fields", {})))
-        elif action == "smart_click":
-            result = sess.run(sess.smart_click(params.get("description", "")))
-        elif action == "smart_type":
-            result = sess.run(sess.smart_type(params.get("description", ""), params.get("text", "")))
-        elif action == "get_text":
-            result = sess.run(sess.get_text())
-        elif action == "get_url":
-            result = sess.run(sess.get_url())
-        elif action == "press":
-            result = sess.run(sess.press(params.get("key", "Enter")))
-        elif action == "close_tab":
-            result = sess.run(sess.close_tab())
-        elif action == "screenshot":
-            result = sess.run(sess.screenshot(params.get("path")))
-        elif action == "back":
-            result = sess.run(sess.back())
-        elif action == "forward":
-            result = sess.run(sess.forward())
-        elif action == "reload":
-            result = sess.run(sess.reload())
-        else:
-            result = _unknown_action(action)
+        gate = _check_browser_safety(sess, action, params, player=player)
+        if gate is not None:
+            _log(player, gate)
+            return gate
+
+        result = _execute_interactive(sess, action, params)
 
     except concurrent.futures.TimeoutError:
         result = f"Browser action '{action}' timed out (60s)."

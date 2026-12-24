@@ -1015,3 +1015,174 @@ def save_providers(mode: str = None, pipeline: dict = None, creds: dict = None,
 
     data["providers"] = block
     _write_config(data)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  VISION / ULTRON Mode Flag (default False — restricted even when True)
+# ─────────────────────────────────────────────────────────────────────────────
+def get_ultron_enabled() -> bool:
+    """True only when user explicitly enabled Mode 2 (ULTRON RESTRICTED)."""
+    try:
+        return bool(load_api_keys().get("ultron_enabled", False))
+    except Exception:
+        return False
+
+
+def set_ultron_enabled(enabled: bool) -> None:
+    """Persist ultron_enabled without touching credentials or other keys."""
+    _patch_config(ultron_enabled=bool(enabled))
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  Independent ULTRON Gemini Credential & Fallback Policy (no silent sharing!)
+# ─────────────────────────────────────────────────────────────────────────────
+# IMPORTANT GOOGLE QUOTA NOTE:
+#   A second API key created in the SAME Google Cloud project shares the same
+#   RPM/TPM/RPD project quota pool. For genuinely independent quota, create
+#   ultron_gemini_api_key inside a SEPARATE Google Cloud project.
+DEFAULT_ULTRON_FALLBACK_POLICY: dict = {
+    "allow_jarvis_key": False,     # Never silently share JARVIS's Gemini key.
+    "allow_live_tail": False,      # Never silently drain JARVIS's Live pool.
+    "allowed_providers": [],       # Explicit opt-in provider IDs for ULTRON.
+}
+
+DEFAULT_USAGE_BUDGETS: dict = {
+    "jarvis": {
+        "enabled": True,
+        "max_requests_per_min": 60,
+        "max_requests_per_day": 1000,
+        "max_tokens_per_day": 0,                 # 0 = report-only (no forced cutoff)
+        "max_estimated_cost_usd_per_day": 0.0,   # 0 = report-only
+    },
+    "ultron": {
+        "enabled": True,
+        "max_requests_per_min": 20,
+        "max_requests_per_day": 200,
+        "max_tokens_per_day": 500_000,
+        "max_estimated_cost_usd_per_day": 1.0,   # estimated USD ceiling when known
+    },
+}
+
+
+def get_ultron_gemini_key() -> str | None:
+    """Return ULTRON's dedicated DPAPI-protected Gemini key, or None if unset.
+
+    NEVER falls back to `gemini_api_key` (JARVIS's credential).
+    """
+    val = load_api_keys().get("ultron_gemini_api_key")
+    return str(val).strip() if val else None
+
+
+@_locked
+def set_ultron_gemini_key(api_key: str) -> None:
+    """Store ULTRON's independent Gemini key encrypted with DPAPI."""
+    # `_is_credential_key("ultron_gemini_api_key")` is True -> DPAPI encrypted.
+    _patch_config(ultron_gemini_api_key=str(api_key or "").strip())
+
+
+def get_ultron_fallback_policy() -> dict:
+    """Return ULTRON's explicit fallback policy (default deny silent sharing)."""
+    raw = load_api_keys().get("ultron_fallback_policy")
+    raw = raw if isinstance(raw, dict) else {}
+    provs = raw.get("allowed_providers")
+    if isinstance(provs, list):
+        clean_provs = [str(p).strip() for p in provs if str(p).strip()]
+    else:
+        clean_provs = []
+    return {
+        "allow_jarvis_key": bool(raw.get("allow_jarvis_key", False)),
+        "allow_live_tail": bool(raw.get("allow_live_tail", False)),
+        "allowed_providers": clean_provs,
+    }
+
+
+@_locked
+def save_ultron_fallback_policy(policy: dict) -> None:
+    """Persist ULTRON's explicit fallback policy without touching credentials."""
+    cur = get_ultron_fallback_policy()
+    if "allow_jarvis_key" in (policy or {}):
+        cur["allow_jarvis_key"] = bool(policy["allow_jarvis_key"])
+    if "allow_live_tail" in (policy or {}):
+        cur["allow_live_tail"] = bool(policy["allow_live_tail"])
+    if "allowed_providers" in (policy or {}):
+        provs = policy["allowed_providers"]
+        cur["allowed_providers"] = (
+            [str(p).strip() for p in provs if str(p).strip()]
+            if isinstance(provs, (list, tuple, set)) else []
+        )
+    _patch_config(ultron_fallback_policy=cur)
+
+
+def _clean_budget(raw: dict | None, default: dict) -> dict:
+    src = raw if isinstance(raw, dict) else {}
+    def _int(k: str) -> int:
+        try:
+            return max(0, int(src.get(k, default[k])))
+        except (TypeError, ValueError):
+            return int(default[k])
+    def _flt(k: str) -> float:
+        try:
+            return max(0.0, float(src.get(k, default[k])))
+        except (TypeError, ValueError):
+            return float(default[k])
+    return {
+        "enabled": bool(src.get("enabled", default["enabled"])),
+        "max_requests_per_min": _int("max_requests_per_min"),
+        "max_requests_per_day": _int("max_requests_per_day"),
+        "max_tokens_per_day": _int("max_tokens_per_day"),
+        "max_estimated_cost_usd_per_day": _flt("max_estimated_cost_usd_per_day"),
+    }
+
+
+def get_usage_budgets() -> dict:
+    """Return independent per-mode usage budgets for `jarvis` and `ultron`."""
+    raw = load_api_keys().get("usage_budgets")
+    raw = raw if isinstance(raw, dict) else {}
+    return {
+        "jarvis": _clean_budget(raw.get("jarvis"), DEFAULT_USAGE_BUDGETS["jarvis"]),
+        "ultron": _clean_budget(raw.get("ultron"), DEFAULT_USAGE_BUDGETS["ultron"]),
+    }
+
+
+def get_mode_budget(mode: str) -> dict:
+    m = str(mode or "jarvis").strip().lower()
+    if m not in ("jarvis", "ultron"):
+        m = "jarvis"
+    return get_usage_budgets()[m]
+
+
+@_locked
+def save_mode_budget(mode: str, values: dict) -> None:
+    m = str(mode or "").strip().lower()
+    if m not in ("jarvis", "ultron"):
+        raise ValueError(f"unsupported budget mode: {mode!r}")
+    budgets = get_usage_budgets()
+    merged = dict(budgets[m])
+    merged.update(values or {})
+    budgets[m] = _clean_budget(merged, DEFAULT_USAGE_BUDGETS[m])
+    _patch_config(usage_budgets=budgets)
+
+
+from contextlib import contextmanager as _cm
+
+
+@_cm
+def use_temp_config(config_path: Path, backup_path: Path | None = None):
+    """Redirect CONFIG_FILE and BACKUP_FILE to isolated test paths safely.
+
+    Does NOT alter DPAPI encryption or introduce plaintext fallbacks — tests
+    exercise the exact production encryption path against a throwaway file.
+    """
+    global CONFIG_FILE, BACKUP_FILE
+    old_cfg, old_bak = CONFIG_FILE, BACKUP_FILE
+    target_cfg = Path(config_path)
+    target_bak = Path(backup_path) if backup_path is not None else target_cfg.with_suffix(".json.bak")
+    with _lock:
+        CONFIG_FILE = target_cfg
+        BACKUP_FILE = target_bak
+    try:
+        yield target_cfg
+    finally:
+        with _lock:
+            CONFIG_FILE = old_cfg
+            BACKUP_FILE = old_bak

@@ -960,6 +960,22 @@ class JarvisLive:
                 eng.shutdown(wait=2.0)
         except Exception as e:
             print(f"[Tasks] shutdown: {e}")
+        # Only touch ULTRON shutdown if the module was actually loaded (zero cost when disabled).
+        if "actions.vision_task" in sys.modules:
+            try:
+                sys.modules["actions.vision_task"].shutdown_ultron(timeout_s=3.0)
+            except Exception as e:
+                print(f"[ULTRON] shutdown: {e}")
+
+    def _on_ultron_stop(self) -> None:
+        """Single HUD STOP convergence point -> actions.vision_task.cancel_active_task."""
+        if "actions.vision_task" in sys.modules:
+            try:
+                sys.modules["actions.vision_task"].cancel_active_task(
+                    "hud_stop", player=self.ui
+                )
+            except Exception as e:
+                print(f"[ULTRON] stop: {e}")
 
     def finish(self, timeout: float = 15.0) -> None:
         """Called on the Qt thread after the window has closed. The window is
@@ -1222,7 +1238,30 @@ class JarvisLive:
         return (url, key, f"{url}/auto-login?key={key}", manual,
                 getattr(self._dashboard, "_bind_error", "") or "")
 
+    def _maybe_voice_stop(self, text: str, source: str = "voice_stop") -> bool:
+        """Deterministic, zero-LLM STOP when an ULTRON task is actively running."""
+        vt = sys.modules.get("actions.vision_task")
+        if vt is None:
+            return False
+        raw = " ".join(str(text or "").strip().lower().split()).strip(".,!?")
+        if raw not in (
+            "stop", "stop now", "halt", "cancel task", "emergency stop",
+            "vision stop", "ultron stop", "jarvis stop",
+        ):
+            return False
+        try:
+            if not vt._active_running():
+                return False
+            vt.cancel_active_task(source, player=self.ui)
+            self.ui.write_log(f"SYS: ULTRON stopped immediately ({source}).")
+            return True
+        except Exception as e:
+            print(f"[ULTRON] {source}: {e}")
+            return False
+
     def _on_text_command(self, text: str):
+        if self._maybe_voice_stop(text, "text_stop"):
+            return
         if not self._loop or not self.session:
             return
         # Respect wake-word sleep: a typed command must not be answered while
@@ -2022,6 +2061,9 @@ class JarvisLive:
                             if txt:
                                 in_buf.append(txt)
                                 self._last_user_speech = time.monotonic()
+                                # Immediate deterministic voice STOP (zero LLM wait)
+                                self._maybe_voice_stop(txt, "voice_stop")
+                                self._maybe_voice_stop(" ".join(in_buf), "voice_stop")
 
                         if sc.turn_complete:
                             if self._turn_done_event:
@@ -2709,6 +2751,7 @@ class JarvisLive:
             hide = self.ui.hide_confirm,
             log  = self.ui.write_log,
         )
+        self.ui.on_ultron_stop = self._on_ultron_stop
         set_trim_notifier(self.ui.write_log)
 
         # Tell the device picker the exact rates the streams open at, from the

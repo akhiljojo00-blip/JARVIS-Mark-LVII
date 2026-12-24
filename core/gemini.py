@@ -246,6 +246,7 @@ MIN_TIMEOUT_MS = 10_000
 
 _key_lock = threading.Lock()
 _cached_key: str | None = None
+_cached_ultron_key: str | None = None
 
 # A rung that answered 429 is out of quota, and on the free tier it will stay
 # that way for a while. Retrying it on every single call is a wasted round trip
@@ -376,7 +377,7 @@ def _cooling(model: str) -> bool:
 
 
 def api_key(refresh: bool = False) -> str:
-    """The Gemini key from config/api_keys.json. Cached; never raises."""
+    """JARVIS's Gemini key (`gemini_api_key`) from config/api_keys.json. Cached; never raises."""
     global _cached_key
     with _key_lock:
         if _cached_key is not None and not refresh:
@@ -397,17 +398,61 @@ def api_key(refresh: bool = False) -> str:
         return _cached_key
 
 
-def client(timeout_ms: int = DEFAULT_TIMEOUT_MS, key: str = ""):
+def ultron_api_key(refresh: bool = False) -> str:
+    """ULTRON's dedicated Gemini key (`ultron_gemini_api_key`). NEVER falls back to JARVIS."""
+    global _cached_ultron_key
+    with _key_lock:
+        if _cached_ultron_key is not None and not refresh:
+            return _cached_ultron_key
+        try:
+            from memory.config_manager import get_ultron_gemini_key
+            new_key = str(get_ultron_gemini_key() or "")
+        except Exception:
+            new_key = ""
+        if new_key.startswith("DPAPI:"):
+            new_key = ""
+        _cached_ultron_key = new_key
+        return _cached_ultron_key
+
+
+def resolve_key_for_mode(
+    mode: str = "jarvis",
+    *,
+    allow_jarvis_fallback: bool = False,
+    refresh: bool = False,
+) -> str:
+    """Resolve the Gemini key strictly according to mode and explicit fallback policy."""
+    m = str(mode or "jarvis").strip().lower()
+    if m == "ultron":
+        uk = ultron_api_key(refresh=refresh)
+        if uk:
+            return uk
+        return api_key(refresh=refresh) if allow_jarvis_fallback else ""
+    return api_key(refresh=refresh)
+
+
+def client(
+    timeout_ms: int = DEFAULT_TIMEOUT_MS,
+    key: str = "",
+    *,
+    mode: str = "jarvis",
+    allow_jarvis_fallback: bool = False,
+):
     """A configured genai.Client with a deadline on it. Raises if there is no
     key, because a caller that cannot work without one should say so."""
     from google import genai
     from google.genai import types as gtypes
 
-    key = key or api_key()
-    if not key:
+    resolved = key or resolve_key_for_mode(mode, allow_jarvis_fallback=allow_jarvis_fallback)
+    if not resolved:
+        if str(mode or "jarvis").strip().lower() == "ultron":
+            raise RuntimeError(
+                "no ULTRON Gemini API key is configured (ultron_gemini_api_key); "
+                "silent fallback to JARVIS key is disabled"
+            )
         raise RuntimeError("no Gemini API key is configured")
     return genai.Client(
-        api_key=key,
+        api_key=resolved,
         http_options=gtypes.HttpOptions(timeout=max(MIN_TIMEOUT_MS, int(timeout_ms))),
     )
 
@@ -690,18 +735,20 @@ def _to_openai_messages(contents, config) -> tuple[list[dict], Optional[float]]:
     return messages, temperature
 
 
-def _provider_call(model: str, contents, config, timeout_ms: int):
+def _provider_call(model: str, contents, config, timeout_ms: int,
+                   *, allow_jarvis_fallback: bool = True):
     """One generation through a configured provider. Raises like every other
     rung, so the loop's error classification applies to it unchanged."""
     from memory.config_manager import get_provider_config
     from providers import registry
 
     pid = model[len(PROVIDER_PREFIX):]
-    cfg = get_provider_config(pid)
+    cfg = dict(get_provider_config(pid) or {})
     missing = registry.missing_fields(pid, cfg)
     if missing:
         raise RuntimeError(f"404 not configured: {', '.join(missing)}")
 
+    cfg["allow_jarvis_fallback"] = bool(allow_jarvis_fallback)
     llm = registry.build(pid, cfg)
     messages, temperature = _to_openai_messages(contents, config)
     text_out, _calls = llm.complete(
@@ -715,7 +762,8 @@ def _provider_call(model: str, contents, config, timeout_ms: int):
 
 def call(contents, tier: str = FAST, config=None,
          timeout_ms: int = DEFAULT_TIMEOUT_MS, key: str = "",
-         provider: str = ""):
+         provider: str = "", mode: str = "jarvis",
+         allow_jarvis_fallback: bool = False, task_id: str = ""):
     """Run one generation, walking the ladder until one answers.
 
     Returns the SDK's own response object, so callers that need more than the
@@ -724,47 +772,96 @@ def call(contents, tier: str = FAST, config=None,
     a silent None during a session nobody can debug is how the original problem
     stayed hidden.
     """
-    # `tier` is normally FAST or SMART. Anything else is taken to be an explicit
-    # model name — screen_agent lets the user pick one in its settings — and it
-    # is tried first, with the reasoning ladder behind it. So a user's choice is
-    # honoured, and a user's choice that is having an outage still degrades to
-    # something that answers instead of to nothing.
+    t0 = time.perf_counter()
+    norm_mode = "ultron" if str(mode or "jarvis").strip().lower() == "ultron" else "jarvis"
+
+    def _log_usage(prov: str, model: str, resp=None, err: str = "",
+                   fallbacks: int = 0, reason: str = "direct") -> None:
+        try:
+            from core.ultron import usage as _umod
+            inp = out = tot = None
+            um = getattr(resp, "usage_metadata", None) if resp is not None else None
+            if um is not None:
+                p = getattr(um, "prompt_token_count", None)
+                c = getattr(um, "candidates_token_count", None)
+                t = getattr(um, "total_token_count", None)
+                inp = int(p) if p is not None else None
+                out = int(c) if c is not None else None
+                tot = int(t) if t is not None else None
+            _umod.get_usage_tracker().record(
+                mode=norm_mode,
+                task_id=task_id,
+                provider=prov,
+                model=model,
+                input_tokens=inp,
+                output_tokens=out,
+                total_tokens=tot,
+                latency_ms=(time.perf_counter() - t0) * 1000.0,
+                retry_count=0,
+                fallback_count=fallbacks,
+                routing_reason=reason,
+                error=err,
+            )
+        except Exception:
+            pass
+
+    # Check per-mode budget before dispatching any call (never breaks on missing config).
+    try:
+        from memory.config_manager import get_mode_budget
+        from core.ultron import usage as _umod
+        budget = get_mode_budget(norm_mode)
+        ok_b, b_why, _ = _umod.get_usage_tracker().check_budget(norm_mode, budget)
+        if not ok_b:
+            print(f"[Gemini] {norm_mode} budget limit reached: {b_why}")
+            _log_usage("budget", "", err=b_why, reason="budget_blocked")
+            return None
+    except Exception:
+        pass
+
     ladder = _LADDERS.get(tier)
     if ladder is None:
         ladder = (tier,) + tuple(m for m in _LADDERS[SMART] if m != tier)
 
-    # A configured provider joins the ladder — behind Gemini by default, in
-    # front of it when the user has asked for that. One config read; on an
-    # install with no provider this is an empty tuple and nothing changes.
+    ultron_policy = None
+    if norm_mode == "ultron":
+        try:
+            from memory.config_manager import get_ultron_fallback_policy
+            ultron_policy = get_ultron_fallback_policy()
+        except Exception:
+            ultron_policy = {"allow_jarvis_key": False, "allow_live_tail": False, "allowed_providers": []}
+        if not ultron_policy.get("allow_live_tail", False):
+            ladder = tuple(m for m in ladder if m != LIVE)
+        if ultron_policy.get("allow_jarvis_key", False):
+            allow_jarvis_fallback = True
+
     rungs = _provider_rungs(tier)
+    if norm_mode == "ultron" and ultron_policy is not None:
+        allowed_set = set(ultron_policy.get("allowed_providers") or [])
+        rungs = tuple(r for r in rungs if r[len(PROVIDER_PREFIX):] in allowed_set)
     if rungs:
         ladder = (rungs + tuple(ladder)) if _provider_first() \
             else (tuple(ladder) + rungs)
 
-    # A service the caller chose for THIS job — dev_agent's coding model — goes
-    # in front of everything, because somebody picked it on purpose. The rest
-    # of the ladder stays behind it, so a service that is down still ends in an
-    # answer rather than in nothing.
     if provider:
-        chosen = PROVIDER_PREFIX + provider
-        rungs = (chosen,) + tuple(r for r in rungs if r != chosen)
-        ladder = (chosen,) + tuple(m for m in ladder if m != chosen)
+        if norm_mode != "ultron" or (ultron_policy and provider in (ultron_policy.get("allowed_providers") or [])):
+            chosen = PROVIDER_PREFIX + provider
+            rungs = (chosen,) + tuple(r for r in rungs if r != chosen)
+            ladder = (chosen,) + tuple(m for m in ladder if m != chosen)
 
-    resolved_key = key or api_key()
+    resolved_key = key or resolve_key_for_mode(
+        norm_mode, allow_jarvis_fallback=allow_jarvis_fallback
+    )
     if not resolved_key:
-        # A provider does not need a Gemini key. Before this, a missing key
-        # meant every one-shot call in the app failed — which is exactly the
-        # situation somebody configuring another provider is trying to leave.
         if not rungs:
-            print("[Gemini] no Gemini API key is configured")
+            if norm_mode == "ultron":
+                print("[Gemini] no ULTRON Gemini API key is configured (no silent fallback to JARVIS key)")
+                _log_usage("gemini_rest", "", err="ultron_gemini_api_key unset", reason="credential_missing")
+            else:
+                print("[Gemini] no Gemini API key is configured")
+                _log_usage("gemini_rest", "", err="gemini_api_key unset", reason="credential_missing")
             return None
         ladder = rungs
 
-    # A recording can only be read by the REST models. Dropping the two rungs
-    # that cannot take one is not a fallback — it is declining to make a request
-    # whose answer is already known, and it is why nothing has to be cooled down
-    # afterwards. Text and images are untouched by this: `_carries_recording`
-    # returns False for every call site that existed before it.
     if _carries_recording(contents):
         ladder = tuple(m for m in ladder
                        if m != LIVE and not m.startswith(PROVIDER_PREFIX))
@@ -775,25 +872,39 @@ def call(contents, tier: str = FAST, config=None,
     cl = None
     tried = usable_rungs(ladder)
     key_refused = False
-    for model in tried:
+    last_err = ""
+    for idx, model in enumerate(tried):
         if key_refused and not model.startswith(PROVIDER_PREFIX):
-            continue                     # same key, same answer — a provider does not use it
+            continue
+        prov_name = (
+            "gemini_live" if model == LIVE
+            else (model[len(PROVIDER_PREFIX):] if model.startswith(PROVIDER_PREFIX) else "gemini_rest")
+        )
         try:
             if model == LIVE:
                 reply = _live_call(contents, config, timeout_ms, resolved_key)
                 if reply is not None:
+                    _log_usage(prov_name, model, reply, fallbacks=idx, reason=f"tier:{tier}")
                     return reply
                 raise RuntimeError("the Live turn came back empty")
             if model.startswith(PROVIDER_PREFIX):
-                return _provider_call(model, contents, config, timeout_ms)
+                reply = _provider_call(
+                    model, contents, config, timeout_ms,
+                    allow_jarvis_fallback=(norm_mode != "ultron" or allow_jarvis_fallback),
+                )
+                _log_usage(prov_name, model, reply, fallbacks=idx, reason=f"tier:{tier}")
+                return reply
             if cl is None:
-                cl = client(timeout_ms=timeout_ms, key=resolved_key)
+                cl = client(timeout_ms=timeout_ms, key=resolved_key, mode=norm_mode)
             kwargs = {"model": model, "contents": contents}
             if config is not None:
                 kwargs["config"] = config
-            return cl.models.generate_content(**kwargs)
+            resp = cl.models.generate_content(**kwargs)
+            _log_usage(prov_name, model, resp, fallbacks=idx, reason=f"tier:{tier}")
+            return resp
         except Exception as e:
             msg = str(e)
+            last_err = f"{type(e).__name__}: {msg[:140]}"
             if is_key_error(msg) and not model.startswith(PROVIDER_PREFIX):
                 key_refused = True
                 print(f"[Gemini] the API key was refused — {msg[:120]}")
@@ -810,6 +921,8 @@ def call(contents, tier: str = FAST, config=None,
                       f"{_UNAVAILABLE_SECONDS // 60} minutes")
             else:
                 print(f"[Gemini] {model}: {type(e).__name__}: {msg[:140]}")
+    _log_usage("gemini_rest", "", err=last_err or "all rungs failed",
+               fallbacks=max(0, len(tried) - 1), reason="all_failed")
     return None
 
 
